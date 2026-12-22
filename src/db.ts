@@ -1,0 +1,634 @@
+import { sha256Hex } from "./auth";
+
+export type VaultItemKind = "skill" | "rule" | "knowledge";
+export type TaskStatus = "open" | "in_progress" | "done" | "cancelled";
+
+export interface VaultItemMeta {
+  id: string;
+  kind: VaultItemKind;
+  slug: string;
+  title: string;
+  targetPath: string;
+  tags: string[];
+  sha256: string;
+  sizeBytes: number;
+  r2Key: string;
+  preview: string;
+  sourceDevice: string;
+  version: number;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface VaultItemWithContent extends VaultItemMeta {
+  content: string;
+}
+
+export interface MemoryRecord {
+  id: string;
+  category: string;
+  content: string;
+  tags: string[];
+  sourceAgent: string;
+  importance: number;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  notes: string;
+  project: string;
+  tags: string[];
+  sourceAgent: string;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface SyncEventRecord {
+  id: string;
+  device: string;
+  action: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface VaultEnv {
+  VAULT_DB: D1Database;
+  VAULT_BUCKET: R2Bucket;
+  VAULT_API_KEY?: string;
+  VAULT_NAME?: string;
+}
+
+interface VaultItemRow {
+  id: string;
+  kind: VaultItemKind;
+  slug: string;
+  title: string;
+  target_path: string;
+  tags: string;
+  sha256: string;
+  size_bytes: number;
+  r2_key: string;
+  preview: string;
+  source_device: string;
+  version: number;
+  updated_at: string;
+  created_at: string;
+}
+
+interface MemoryRow {
+  id: string;
+  category: string;
+  content: string;
+  tags: string;
+  source_agent: string;
+  importance: number;
+  updated_at: string;
+  created_at: string;
+}
+
+interface TaskRow {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  notes: string;
+  project: string;
+  tags: string;
+  source_agent: string;
+  updated_at: string;
+  created_at: string;
+}
+
+interface SyncEventRow {
+  id: string;
+  device: string;
+  action: string;
+  summary: string;
+  created_at: string;
+}
+
+function parseTags(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === "string");
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function mapItemRow(row: VaultItemRow): VaultItemMeta {
+  return {
+    id: row.id,
+    kind: row.kind,
+    slug: row.slug,
+    title: row.title,
+    targetPath: row.target_path,
+    tags: parseTags(row.tags),
+    sha256: row.sha256,
+    sizeBytes: row.size_bytes,
+    r2Key: row.r2_key,
+    preview: row.preview,
+    sourceDevice: row.source_device,
+    version: row.version,
+    updatedAt: row.updated_at,
+    createdAt: row.created_at,
+  };
+}
+
+function mapMemoryRow(row: MemoryRow): MemoryRecord {
+  return {
+    id: row.id,
+    category: row.category,
+    content: row.content,
+    tags: parseTags(row.tags),
+    sourceAgent: row.source_agent,
+    importance: row.importance,
+    updatedAt: row.updated_at,
+    createdAt: row.created_at,
+  };
+}
+
+function mapTaskRow(row: TaskRow): TaskRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    notes: row.notes,
+    project: row.project,
+    tags: parseTags(row.tags),
+    sourceAgent: row.source_agent,
+    updatedAt: row.updated_at,
+    createdAt: row.created_at,
+  };
+}
+
+function normalizeSlug(slug: string): string {
+  return slug
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/\.\.+/g, ".")
+    .replace(/[^a-zA-Z0-9._/-]/g, "-");
+}
+
+export async function listVaultItems(
+  env: VaultEnv,
+  opts: { kind?: VaultItemKind; query?: string; limit?: number } = {},
+): Promise<VaultItemMeta[]> {
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+
+  if (opts.kind) {
+    clauses.push("kind = ?");
+    binds.push(opts.kind);
+  }
+  if (opts.query && opts.query.trim()) {
+    const like = `%${opts.query.trim()}%`;
+    clauses.push("(slug LIKE ? OR title LIKE ? OR preview LIKE ? OR tags LIKE ?)");
+    binds.push(like, like, like, like);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+  binds.push(limit);
+
+  const result = await env.VAULT_DB.prepare(
+    `SELECT * FROM vault_items ${where} ORDER BY updated_at DESC LIMIT ?`,
+  )
+    .bind(...binds)
+    .all<VaultItemRow>();
+
+  return (result.results ?? []).map(mapItemRow);
+}
+
+export async function getVaultItem(
+  env: VaultEnv,
+  kind: VaultItemKind,
+  slug: string,
+): Promise<VaultItemWithContent | null> {
+  const cleanSlug = normalizeSlug(slug);
+  const row = await env.VAULT_DB.prepare(
+    "SELECT * FROM vault_items WHERE kind = ? AND slug = ?",
+  )
+    .bind(kind, cleanSlug)
+    .first<VaultItemRow>();
+
+  if (!row) return null;
+  const obj = await env.VAULT_BUCKET.get(row.r2_key);
+  const content = obj ? await obj.text() : row.preview;
+
+  return {
+    ...mapItemRow(row),
+    content,
+  };
+}
+
+export async function upsertVaultItem(
+  env: VaultEnv,
+  input: {
+    kind: VaultItemKind;
+    slug: string;
+    title?: string;
+    content: string;
+    targetPath?: string;
+    tags?: string[];
+    sourceDevice?: string;
+  },
+): Promise<{ item: VaultItemMeta; unchanged: boolean }> {
+  const cleanSlug = normalizeSlug(input.slug);
+  if (!cleanSlug) {
+    throw new Error("slug is required");
+  }
+
+  const now = new Date().toISOString();
+  const digest = await sha256Hex(input.content);
+  const sizeBytes = new TextEncoder().encode(input.content).byteLength;
+  const r2Key = `${input.kind}/${cleanSlug}`;
+  const preview = input.content.slice(0, 600);
+  const tagsJson = JSON.stringify(input.tags ?? []);
+  const title = input.title?.trim() || cleanSlug;
+  const targetPath = input.targetPath?.trim() || "";
+  const sourceDevice = input.sourceDevice?.trim() || "web";
+
+  const existing = await env.VAULT_DB.prepare(
+    "SELECT * FROM vault_items WHERE kind = ? AND slug = ?",
+  )
+    .bind(input.kind, cleanSlug)
+    .first<VaultItemRow>();
+
+  if (existing && existing.sha256 === digest && existing.target_path === targetPath) {
+    return { item: mapItemRow(existing), unchanged: true };
+  }
+
+  await env.VAULT_BUCKET.put(r2Key, input.content, {
+    httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+    customMetadata: {
+      kind: input.kind,
+      slug: cleanSlug,
+      sha256: digest,
+    },
+  });
+
+  if (existing) {
+    const nextVersion = existing.version + 1;
+    await env.VAULT_DB.prepare(
+      `UPDATE vault_items
+       SET title = ?, target_path = ?, tags = ?, sha256 = ?, size_bytes = ?,
+           r2_key = ?, preview = ?, source_device = ?, version = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        title,
+        targetPath,
+        tagsJson,
+        digest,
+        sizeBytes,
+        r2Key,
+        preview,
+        sourceDevice,
+        nextVersion,
+        now,
+        existing.id,
+      )
+      .run();
+
+    return {
+      item: {
+        ...mapItemRow(existing),
+        title,
+        targetPath,
+        tags: input.tags ?? [],
+        sha256: digest,
+        sizeBytes,
+        r2Key,
+        preview,
+        sourceDevice,
+        version: nextVersion,
+        updatedAt: now,
+      },
+      unchanged: false,
+    };
+  }
+
+  const id = crypto.randomUUID();
+  await env.VAULT_DB.prepare(
+    `INSERT INTO vault_items (
+      id, kind, slug, title, target_path, tags, sha256, size_bytes,
+      r2_key, preview, source_device, version, updated_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+  )
+    .bind(
+      id,
+      input.kind,
+      cleanSlug,
+      title,
+      targetPath,
+      tagsJson,
+      digest,
+      sizeBytes,
+      r2Key,
+      preview,
+      sourceDevice,
+      now,
+      now,
+    )
+    .run();
+
+  return {
+    item: {
+      id,
+      kind: input.kind,
+      slug: cleanSlug,
+      title,
+      targetPath,
+      tags: input.tags ?? [],
+      sha256: digest,
+      sizeBytes,
+      r2Key,
+      preview,
+      sourceDevice,
+      version: 1,
+      updatedAt: now,
+      createdAt: now,
+    },
+    unchanged: false,
+  };
+}
+
+export async function deleteVaultItem(
+  env: VaultEnv,
+  kind: VaultItemKind,
+  slug: string,
+): Promise<boolean> {
+  const cleanSlug = normalizeSlug(slug);
+  const existing = await env.VAULT_DB.prepare(
+    "SELECT id, r2_key FROM vault_items WHERE kind = ? AND slug = ?",
+  )
+    .bind(kind, cleanSlug)
+    .first<{ id: string; r2_key: string }>();
+
+  if (!existing) return false;
+  await Promise.all([
+    env.VAULT_BUCKET.delete(existing.r2_key),
+    env.VAULT_DB.prepare("DELETE FROM vault_items WHERE id = ?").bind(existing.id).run(),
+  ]);
+  return true;
+}
+
+export async function listMemories(
+  env: VaultEnv,
+  opts: { category?: string; query?: string; limit?: number } = {},
+): Promise<MemoryRecord[]> {
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+
+  if (opts.category && opts.category.trim()) {
+    clauses.push("category = ?");
+    binds.push(opts.category.trim());
+  }
+  if (opts.query && opts.query.trim()) {
+    const like = `%${opts.query.trim()}%`;
+    clauses.push("(content LIKE ? OR tags LIKE ? OR category LIKE ?)");
+    binds.push(like, like, like);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+  binds.push(limit);
+
+  const result = await env.VAULT_DB.prepare(
+    `SELECT * FROM memories ${where} ORDER BY importance DESC, updated_at DESC LIMIT ?`,
+  )
+    .bind(...binds)
+    .all<MemoryRow>();
+
+  return (result.results ?? []).map(mapMemoryRow);
+}
+
+export async function createMemory(
+  env: VaultEnv,
+  input: {
+    content: string;
+    category?: string;
+    tags?: string[];
+    sourceAgent?: string;
+    importance?: number;
+  },
+): Promise<MemoryRecord> {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const category = input.category?.trim() || "habit";
+  const tags = input.tags ?? [];
+  const sourceAgent = input.sourceAgent?.trim() || "manual";
+  const importance = Math.min(Math.max(Math.round(input.importance ?? 3), 1), 5);
+
+  await env.VAULT_DB.prepare(
+    `INSERT INTO memories (id, category, content, tags, source_agent, importance, updated_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(id, category, input.content.trim(), JSON.stringify(tags), sourceAgent, importance, now, now)
+    .run();
+
+  return {
+    id,
+    category,
+    content: input.content.trim(),
+    tags,
+    sourceAgent,
+    importance,
+    updatedAt: now,
+    createdAt: now,
+  };
+}
+
+export async function deleteMemory(env: VaultEnv, id: string): Promise<boolean> {
+  const res = await env.VAULT_DB.prepare("DELETE FROM memories WHERE id = ?").bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function listTasks(
+  env: VaultEnv,
+  opts: { status?: TaskStatus; project?: string; query?: string; limit?: number } = {},
+): Promise<TaskRecord[]> {
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+
+  if (opts.status) {
+    clauses.push("status = ?");
+    binds.push(opts.status);
+  }
+  if (opts.project && opts.project.trim()) {
+    clauses.push("project = ?");
+    binds.push(opts.project.trim());
+  }
+  if (opts.query && opts.query.trim()) {
+    const like = `%${opts.query.trim()}%`;
+    clauses.push("(title LIKE ? OR notes LIKE ? OR project LIKE ? OR tags LIKE ?)");
+    binds.push(like, like, like, like);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+  binds.push(limit);
+
+  const result = await env.VAULT_DB.prepare(
+    `SELECT * FROM tasks ${where} ORDER BY updated_at DESC LIMIT ?`,
+  )
+    .bind(...binds)
+    .all<TaskRow>();
+
+  return (result.results ?? []).map(mapTaskRow);
+}
+
+export async function upsertTask(
+  env: VaultEnv,
+  input: {
+    id?: string;
+    title: string;
+    status?: TaskStatus;
+    notes?: string;
+    project?: string;
+    tags?: string[];
+    sourceAgent?: string;
+  },
+): Promise<TaskRecord> {
+  const now = new Date().toISOString();
+  const status: TaskStatus = input.status ?? "open";
+  const notes = input.notes ?? "";
+  const project = input.project?.trim() ?? "";
+  const tags = input.tags ?? [];
+  const sourceAgent = input.sourceAgent?.trim() || "manual";
+
+  if (input.id) {
+    const existing = await env.VAULT_DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(input.id)
+      .first<TaskRow>();
+    if (existing) {
+      await env.VAULT_DB.prepare(
+        `UPDATE tasks SET title = ?, status = ?, notes = ?, project = ?, tags = ?, source_agent = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+        .bind(
+          input.title.trim(),
+          status,
+          notes,
+          project,
+          JSON.stringify(tags),
+          sourceAgent,
+          now,
+          input.id,
+        )
+        .run();
+
+      return {
+        id: existing.id,
+        title: input.title.trim(),
+        status,
+        notes,
+        project,
+        tags,
+        sourceAgent,
+        updatedAt: now,
+        createdAt: existing.created_at,
+      };
+    }
+  }
+
+  const id = input.id || crypto.randomUUID();
+  await env.VAULT_DB.prepare(
+    `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      id,
+      input.title.trim(),
+      status,
+      notes,
+      project,
+      JSON.stringify(tags),
+      sourceAgent,
+      now,
+      now,
+    )
+    .run();
+
+  return {
+    id,
+    title: input.title.trim(),
+    status,
+    notes,
+    project,
+    tags,
+    sourceAgent,
+    updatedAt: now,
+    createdAt: now,
+  };
+}
+
+export async function deleteTask(env: VaultEnv, id: string): Promise<boolean> {
+  const res = await env.VAULT_DB.prepare("DELETE FROM tasks WHERE id = ?").bind(id).run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function recordSyncEvent(
+  env: VaultEnv,
+  device: string,
+  action: string,
+  summary: string,
+): Promise<void> {
+  await env.VAULT_DB.prepare(
+    "INSERT INTO sync_events (id, device, action, summary, created_at) VALUES (?, ?, ?, ?, ?)",
+  )
+    .bind(crypto.randomUUID(), device, action, summary, new Date().toISOString())
+    .run();
+}
+
+export async function getVaultSummary(env: VaultEnv): Promise<{
+  counts: {
+    skills: number;
+    rules: number;
+    knowledge: number;
+    memories: number;
+    tasks: number;
+  };
+  recentSyncs: SyncEventRecord[];
+}> {
+  const [itemCounts, memCount, taskCount, syncRows] = await Promise.all([
+    env.VAULT_DB.prepare("SELECT kind, COUNT(*) as count FROM vault_items GROUP BY kind").all<{
+      kind: VaultItemKind;
+      count: number;
+    }>(),
+    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM memories").first<{ count: number }>(),
+    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM tasks").first<{ count: number }>(),
+    env.VAULT_DB.prepare("SELECT * FROM sync_events ORDER BY created_at DESC LIMIT 10").all<SyncEventRow>(),
+  ]);
+
+  const byKind: Record<VaultItemKind, number> = { skill: 0, rule: 0, knowledge: 0 };
+  for (const row of itemCounts.results ?? []) {
+    if (row.kind in byKind) {
+      byKind[row.kind] = Number(row.count);
+    }
+  }
+
+  return {
+    counts: {
+      skills: byKind.skill,
+      rules: byKind.rule,
+      knowledge: byKind.knowledge,
+      memories: Number(memCount?.count ?? 0),
+      tasks: Number(taskCount?.count ?? 0),
+    },
+    recentSyncs: (syncRows.results ?? []).map((r) => ({
+      id: r.id,
+      device: r.device,
+      action: r.action,
+      summary: r.summary,
+      createdAt: r.created_at,
+    })),
+  };
+}

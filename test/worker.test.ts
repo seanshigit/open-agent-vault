@@ -1,0 +1,330 @@
+import { describe, expect, it } from "vitest";
+import { createApp } from "../src/index";
+import { scanForSecrets } from "../src/redaction";
+
+/**
+ * Minimal in-memory D1 + R2 fakes to test Worker routing, auth, MCP, and persistence logic
+ * deterministically without external network or Cloudflare credentials.
+ */
+function createMockEnv(apiKey = "test-secret-token-123456") {
+  const r2Store = new Map<string, string>();
+  const tables = {
+    vault_items: new Map<string, Record<string, unknown>>(),
+    memories: new Map<string, Record<string, unknown>>(),
+    tasks: new Map<string, Record<string, unknown>>(),
+    sync_events: [] as Array<Record<string, unknown>>,
+  };
+
+  const VAULT_BUCKET = {
+    async put(key: string, value: string) {
+      r2Store.set(key, String(value));
+      return null;
+    },
+    async get(key: string) {
+      const val = r2Store.get(key);
+      if (val === undefined) return null;
+      return { text: async () => val };
+    },
+    async delete(key: string) {
+      r2Store.delete(key);
+    },
+  } as unknown as R2Bucket;
+
+  const VAULT_DB = {
+    prepare(sql: string) {
+      let args: unknown[] = [];
+      const stmt = {
+        bind(...values: unknown[]) {
+          args = values;
+          return stmt;
+        },
+        async first<T>() {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+          if (normalized.startsWith("SELECT * FROM vault_items WHERE kind = ? AND slug = ?")) {
+            return (tables.vault_items.get(`${args[0]}:${args[1]}`) ?? null) as T | null;
+          }
+          if (normalized.startsWith("SELECT id, r2_key FROM vault_items WHERE kind = ? AND slug = ?")) {
+            return (tables.vault_items.get(`${args[0]}:${args[1]}`) ?? null) as T | null;
+          }
+          if (normalized.startsWith("SELECT COUNT(*) as count FROM memories")) {
+            return { count: tables.memories.size } as T;
+          }
+          if (normalized.startsWith("SELECT COUNT(*) as count FROM tasks")) {
+            return { count: tables.tasks.size } as T;
+          }
+          if (normalized.startsWith("SELECT * FROM tasks WHERE id = ?")) {
+            return (tables.tasks.get(String(args[0])) ?? null) as T | null;
+          }
+          return null;
+        },
+        async all<T>() {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+          if (normalized.startsWith("SELECT kind, COUNT(*) as count FROM vault_items")) {
+            const counts = new Map<string, number>();
+            for (const row of tables.vault_items.values()) {
+              const k = String(row.kind);
+              counts.set(k, (counts.get(k) ?? 0) + 1);
+            }
+            return {
+              results: Array.from(counts.entries()).map(([kind, count]) => ({ kind, count })) as T[],
+            };
+          }
+          if (normalized.startsWith("SELECT * FROM vault_items")) {
+            let rows = Array.from(tables.vault_items.values());
+            if (normalized.includes("kind = ?")) {
+              rows = rows.filter((r) => r.kind === args[0]);
+            }
+            return { results: rows as T[] };
+          }
+          if (normalized.startsWith("SELECT * FROM memories")) {
+            let rows = Array.from(tables.memories.values());
+            if (normalized.includes("LIKE ?")) {
+              const needle = String(args[0]).replace(/%/g, "").toLowerCase();
+              rows = rows.filter((r) => String(r.content).toLowerCase().includes(needle));
+            }
+            return { results: rows as T[] };
+          }
+          if (normalized.startsWith("SELECT * FROM tasks")) {
+            let rows = Array.from(tables.tasks.values());
+            if (normalized.includes("status = ?")) {
+              rows = rows.filter((r) => r.status === args[0]);
+            }
+            return { results: rows as T[] };
+          }
+          if (normalized.startsWith("SELECT * FROM sync_events")) {
+            return { results: tables.sync_events as T[] };
+          }
+          return { results: [] as T[] };
+        },
+        async run() {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+          if (normalized.startsWith("INSERT INTO vault_items")) {
+            const [id, kind, slug, title, target_path, tags, sha256, size_bytes, r2_key, preview, source_device, updated_at, created_at] = args;
+            tables.vault_items.set(`${kind}:${slug}`, {
+              id, kind, slug, title, target_path, tags, sha256, size_bytes,
+              r2_key, preview, source_device, version: 1, updated_at, created_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("UPDATE vault_items")) {
+            const [title, target_path, tags, sha256, size_bytes, r2_key, preview, source_device, version, updated_at, id] = args;
+            for (const [k, row] of tables.vault_items.entries()) {
+              if (row.id === id) {
+                tables.vault_items.set(k, {
+                  ...row, title, target_path, tags, sha256, size_bytes,
+                  r2_key, preview, source_device, version, updated_at,
+                });
+                break;
+              }
+            }
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("DELETE FROM vault_items WHERE id = ?")) {
+            for (const [k, row] of tables.vault_items.entries()) {
+              if (row.id === args[0]) {
+                tables.vault_items.delete(k);
+                return { meta: { changes: 1 } };
+              }
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (normalized.startsWith("INSERT INTO memories")) {
+            const [id, category, content, tags, source_agent, importance, updated_at, created_at] = args;
+            tables.memories.set(String(id), {
+              id, category, content, tags, source_agent, importance, updated_at, created_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("DELETE FROM memories WHERE id = ?")) {
+            const deleted = tables.memories.delete(String(args[0]));
+            return { meta: { changes: deleted ? 1 : 0 } };
+          }
+          if (normalized.startsWith("INSERT INTO tasks")) {
+            const [id, title, status, notes, project, tags, source_agent, updated_at, created_at] = args;
+            tables.tasks.set(String(id), {
+              id, title, status, notes, project, tags, source_agent, updated_at, created_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("DELETE FROM tasks WHERE id = ?")) {
+            const deleted = tables.tasks.delete(String(args[0]));
+            return { meta: { changes: deleted ? 1 : 0 } };
+          }
+          if (normalized.startsWith("INSERT INTO sync_events")) {
+            const [id, device, action, summary, created_at] = args;
+            tables.sync_events.push({ id, device, action, summary, created_at });
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+
+  return {
+    VAULT_DB,
+    VAULT_BUCKET,
+    VAULT_NAME: "Open Agent Vault" as const,
+    VAULT_API_KEY: apiKey,
+  };
+}
+
+describe("scanForSecrets", () => {
+  it("flags common API keys and private keys", () => {
+    const findings = scanForSecrets(
+      "OPENAI=sk-proj-1234567890abcdefghijklmnop\n-----BEGIN OPENSSH PRIVATE KEY-----",
+    );
+    expect(findings.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("allows normal markdown rules and skills", () => {
+    expect(scanForSecrets("# AGENTS.md\nPrefer minimal diffs and verifiable tests.")).toEqual([]);
+  });
+});
+
+describe("Open Agent Vault Worker", () => {
+  const app = createApp();
+
+  it("serves health and web dashboard without auth", async () => {
+    const env = createMockEnv();
+    const health = await app.request("/api/health", {}, env);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: true, authConfigured: true });
+
+    const html = await app.request("/", {}, env);
+    expect(html.status).toBe(200);
+    expect(await html.text()).toContain("Open Agent Vault");
+  });
+
+  it("enforces Bearer auth on protected routes", async () => {
+    const env = createMockEnv("super-secret");
+    const noAuth = await app.request("/api/summary", {}, env);
+    expect(noAuth.status).toBe(401);
+
+    const badAuth = await app.request(
+      "/api/summary",
+      { headers: { Authorization: "Bearer wrong" } },
+      env,
+    );
+    expect(badAuth.status).toBe(401);
+
+    const ok = await app.request(
+      "/api/summary",
+      { headers: { Authorization: "Bearer super-secret" } },
+      env,
+    );
+    expect(ok.status).toBe(200);
+  });
+
+  it("blocks secrets on upload and versions clean assets", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    const blocked = await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ content: "token=ghp_1234567890abcdefghijklmnop" }),
+      },
+      env,
+    );
+    expect(blocked.status).toBe(422);
+
+    const first = await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ content: "# Rules v1", targetPath: "~/.codex/AGENTS.md" }),
+      },
+      env,
+    );
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ unchanged: false, item: { version: 1 } });
+
+    const second = await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ content: "# Rules v1", targetPath: "~/.codex/AGENTS.md" }),
+      },
+      env,
+    );
+    expect(await second.json()).toMatchObject({ unchanged: true, item: { version: 1 } });
+
+    const fetched = await app.request("/api/items/rule/codex%2FAGENTS.md", { headers: auth }, env);
+    expect(fetched.status).toBe(200);
+    expect(await fetched.json()).toMatchObject({ item: { content: "# Rules v1" } });
+  });
+
+  it("supports MCP JSON-RPC tools for memories, tasks, and vault items", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    const init = await app.request(
+      "/mcp",
+      { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) },
+      env,
+    );
+    expect(init.status).toBe(200);
+    expect(await init.json()).toMatchObject({ id: 1, result: { protocolVersion: "2024-11-05" } });
+
+    const saveMem = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "memory_save",
+            arguments: { category: "habit", content: "Prefer Karpathy surgical diffs" },
+          },
+        }),
+      },
+      env,
+    );
+    expect(saveMem.status).toBe(200);
+
+    const searchMem = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "memory_search", arguments: { query: "Karpathy" } },
+        }),
+      },
+      env,
+    );
+    const searchBody = (await searchMem.json()) as { result: { content: Array<{ text: string }> } };
+    expect(searchBody.result.content[0]?.text).toContain("Karpathy surgical diffs");
+
+    const logTask = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "task_log",
+            arguments: { title: "Deploy Open Agent Vault", status: "done", project: "oav" },
+          },
+        }),
+      },
+      env,
+    );
+    expect(logTask.status).toBe(200);
+  });
+});

@@ -1,0 +1,473 @@
+export function renderDashboardHtml(vaultName: string): string {
+  const safeName = vaultName
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeName}</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --panel: #121722;
+      --panel-2: #181f2e;
+      --border: #263044;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #4f8cff;
+      --accent-2: #22c55e;
+      --danger: #ef4444;
+      --warn: #f59e0b;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.15);
+      color: #8ab4ff;
+      border: 1px solid rgba(79, 140, 255, 0.35);
+    }
+    main { max-width: 1120px; margin: 0 auto; padding: 24px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .stat { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .stat .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat .num { font-size: 26px; font-weight: 700; margin-top: 4px; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+    .tab {
+      background: var(--panel);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input, textarea, select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    textarea { width: 100%; min-height: 140px; font-family: var(--mono); }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); }
+    button.danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .item {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 10px;
+    }
+    .item-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+    pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .pill {
+      display: inline-block;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      margin-right: 6px;
+    }
+    .pill.done { color: #86efac; border-color: rgba(34, 197, 94, 0.4); }
+    .pill.in_progress { color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); }
+    .hidden { display: none; }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px;
+      background: var(--panel-2); border: 1px solid var(--accent);
+      padding: 10px 14px; border-radius: 8px; font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>${safeName}</span>
+      <span class="badge">Cloudflare Workers · D1 + R2 · MCP</span>
+    </div>
+    <div class="row">
+      <button id="refreshBtn" class="secondary hidden">Refresh</button>
+      <button id="logoutBtn" class="secondary hidden">Disconnect</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="authCard" class="card">
+      <h2 style="margin-top:0">Connect to Your Vault</h2>
+      <p style="color:var(--muted);margin-top:0">Enter your <code>VAULT_API_KEY</code> (stored locally in your browser's <code>localStorage</code>).</p>
+      <div class="row">
+        <input id="tokenInput" type="password" placeholder="Paste VAULT_API_KEY..." style="flex:1;min-width:240px" />
+        <button id="connectBtn">Connect</button>
+      </div>
+    </section>
+
+    <section id="app" class="hidden">
+      <div class="grid" id="statsGrid"></div>
+
+      <div class="tabs">
+        <button class="tab active" data-tab="items">Skills / Rules / Knowledge</button>
+        <button class="tab" data-tab="memories">Memories & Habits</button>
+        <button class="tab" data-tab="tasks">Tasks</button>
+        <button class="tab" data-tab="connect">MCP & CLI Setup</button>
+      </div>
+
+      <div id="tab-items">
+        <div class="card">
+          <div class="row" style="margin-bottom:12px">
+            <select id="itemKindFilter">
+              <option value="">All kinds</option>
+              <option value="skill">Skills</option>
+              <option value="rule">Rules</option>
+              <option value="knowledge">Knowledge</option>
+            </select>
+            <input id="itemQuery" placeholder="Search slug, title, preview..." style="flex:1;min-width:200px" />
+            <button id="itemSearchBtn" class="secondary">Search</button>
+            <button id="toggleNewItemBtn">+ New Asset</button>
+          </div>
+          <div id="newItemForm" class="hidden" style="margin-top:12px;border-top:1px solid var(--border);padding-top:12px">
+            <div class="row" style="margin-bottom:8px">
+              <select id="newItemKind">
+                <option value="rule">rule</option>
+                <option value="skill">skill</option>
+                <option value="knowledge">knowledge</option>
+              </select>
+              <input id="newItemSlug" placeholder="slug (e.g. codex/AGENTS.md)" style="flex:1" />
+              <input id="newItemTarget" placeholder="local target path (optional)" style="flex:1" />
+            </div>
+            <textarea id="newItemContent" placeholder="Markdown content..."></textarea>
+            <div class="row" style="margin-top:8px">
+              <button id="saveItemBtn">Save Asset</button>
+            </div>
+          </div>
+        </div>
+        <div id="itemsList"></div>
+      </div>
+
+      <div id="tab-memories" class="hidden">
+        <div class="card">
+          <div class="row" style="margin-bottom:8px">
+            <input id="memCategory" value="habit" placeholder="category" style="width:140px" />
+            <input id="memContent" placeholder="Add a coding habit, preference, or decision..." style="flex:1;min-width:240px" />
+            <button id="addMemBtn">Save Memory</button>
+          </div>
+        </div>
+        <div id="memoriesList"></div>
+      </div>
+
+      <div id="tab-tasks" class="hidden">
+        <div class="card">
+          <div class="row" style="margin-bottom:8px">
+            <input id="taskTitle" placeholder="Task title..." style="flex:2;min-width:220px" />
+            <input id="taskProject" placeholder="project (optional)" style="flex:1;min-width:140px" />
+            <select id="taskStatus">
+              <option value="open">open</option>
+              <option value="in_progress">in_progress</option>
+              <option value="done">done</option>
+            </select>
+            <button id="addTaskBtn">Log Task</button>
+          </div>
+          <input id="taskNotes" placeholder="Notes / outcome..." style="width:100%" />
+        </div>
+        <div id="tasksList"></div>
+      </div>
+
+      <div id="tab-connect" class="hidden">
+        <div class="card">
+          <h3 style="margin-top:0">MCP Endpoint (Antigravity / Claude Code / Codex / Cursor)</h3>
+          <pre id="mcpSnippet"></pre>
+          <h3>Local Sync CLI</h3>
+          <pre id="cliSnippet"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const TOKEN_KEY = "oav_api_key";
+    const $ = (id) => document.getElementById(id);
+    const toast = (msg) => {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.remove("hidden");
+      setTimeout(() => el.classList.add("hidden"), 2600);
+    };
+
+    function getToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + getToken(),
+          ...(opts.headers || {}),
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    }
+
+    async function loadAll() {
+      const summary = await api("/api/summary");
+      const c = summary.counts;
+      $("statsGrid").innerHTML = [
+        ["Skills", c.skills],
+        ["Rules", c.rules],
+        ["Knowledge", c.knowledge],
+        ["Memories", c.memories],
+        ["Tasks", c.tasks],
+      ].map(([l, n]) => '<div class="stat"><div class="label">' + l + '</div><div class="num">' + n + '</div></div>').join("");
+
+      await Promise.all([loadItems(), loadMemories(), loadTasks()]);
+
+      const origin = location.origin;
+      $("mcpSnippet").textContent = JSON.stringify({
+        mcpServers: {
+          "open-agent-vault": {
+            url: origin + "/mcp",
+            headers: { Authorization: "Bearer <YOUR_VAULT_API_KEY>" }
+          }
+        }
+      }, null, 2);
+      $("cliSnippet").textContent =
+        "npx oav init --url " + origin + " --token <YOUR_VAULT_API_KEY>\\n" +
+        "npx oav status\\n" +
+        "npx oav push\\n" +
+        "npx oav pull";
+    }
+
+    async function loadItems() {
+      const kind = $("itemKindFilter").value;
+      const q = $("itemQuery").value.trim();
+      const params = new URLSearchParams();
+      if (kind) params.set("kind", kind);
+      if (q) params.set("q", q);
+      const { items } = await api("/api/items?" + params.toString());
+      $("itemsList").innerHTML = items.length ? items.map((it) =>
+        '<div class="item">' +
+          '<div class="item-head">' +
+            '<div><span class="pill">' + esc(it.kind) + '</span><strong>' + esc(it.slug) + '</strong></div>' +
+            '<div class="row">' +
+              '<span class="meta">v' + it.version + ' · ' + esc(it.sourceDevice) + ' · ' + esc(it.updatedAt.slice(0,16)) + '</span>' +
+              '<button class="secondary" onclick="viewItem(\\'' + esc(it.kind) + '\\',\\'' + esc(it.slug) + '\\')">View</button>' +
+              '<button class="danger" onclick="delItem(\\'' + esc(it.kind) + '\\',\\'' + esc(it.slug) + '\\')">Delete</button>' +
+            '</div>' +
+          '</div>' +
+          (it.targetPath ? '<div class="meta" style="margin-top:4px">local: ' + esc(it.targetPath) + '</div>' : '') +
+          '<pre style="margin-top:8px">' + esc(it.preview) + '</pre>' +
+        '</div>'
+      ).join("") : '<div class="card" style="color:var(--muted)">No synced assets yet. Use CLI <code>oav push</code> or click "+ New Asset".</div>';
+    }
+
+    window.viewItem = async (kind, slug) => {
+      const { item } = await api("/api/items/" + kind + "/" + encodeURIComponent(slug));
+      $("newItemForm").classList.remove("hidden");
+      $("newItemKind").value = item.kind;
+      $("newItemSlug").value = item.slug;
+      $("newItemTarget").value = item.targetPath || "";
+      $("newItemContent").value = item.content || "";
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    };
+
+    window.delItem = async (kind, slug) => {
+      if (!confirm("Delete " + kind + "/" + slug + "?")) return;
+      await api("/api/items/" + kind + "/" + encodeURIComponent(slug), { method: "DELETE" });
+      toast("Deleted " + slug);
+      await loadAll();
+    };
+
+    async function loadMemories() {
+      const { memories } = await api("/api/memories");
+      $("memoriesList").innerHTML = memories.length ? memories.map((m) =>
+        '<div class="item"><div class="item-head">' +
+          '<div><span class="pill">' + esc(m.category) + '</span><span>' + esc(m.content) + '</span></div>' +
+          '<div class="row"><span class="meta">' + esc(m.sourceAgent) + '</span>' +
+          '<button class="danger" onclick="delMem(\\'' + esc(m.id) + '\\')">Delete</button></div>' +
+        '</div></div>'
+      ).join("") : '<div class="card" style="color:var(--muted)">No memories yet.</div>';
+    }
+
+    window.delMem = async (id) => {
+      await api("/api/memories/" + id, { method: "DELETE" });
+      toast("Memory deleted");
+      await loadAll();
+    };
+
+    async function loadTasks() {
+      const { tasks } = await api("/api/tasks");
+      $("tasksList").innerHTML = tasks.length ? tasks.map((t) =>
+        '<div class="item"><div class="item-head">' +
+          '<div><span class="pill ' + esc(t.status) + '">' + esc(t.status) + '</span><strong>' + esc(t.title) + '</strong>' +
+          (t.project ? ' <span class="meta">[' + esc(t.project) + ']</span>' : '') + '</div>' +
+          '<div class="row"><span class="meta">' + esc(t.updatedAt.slice(0,16)) + '</span>' +
+          '<button class="danger" onclick="delTask(\\'' + esc(t.id) + '\\')">Delete</button></div>' +
+        '</div>' + (t.notes ? '<div style="margin-top:6px;color:var(--muted);font-size:13px">' + esc(t.notes) + '</div>' : '') + '</div>'
+      ).join("") : '<div class="card" style="color:var(--muted)">No tasks logged yet.</div>';
+    }
+
+    window.delTask = async (id) => {
+      await api("/api/tasks/" + id, { method: "DELETE" });
+      toast("Task deleted");
+      await loadAll();
+    };
+
+    async function connect() {
+      const tok = $("tokenInput").value.trim() || getToken();
+      if (!tok) return toast("Please enter VAULT_API_KEY");
+      localStorage.setItem(TOKEN_KEY, tok);
+      try {
+        await loadAll();
+        $("authCard").classList.add("hidden");
+        $("app").classList.remove("hidden");
+        $("refreshBtn").classList.remove("hidden");
+        $("logoutBtn").classList.remove("hidden");
+      } catch (e) {
+        localStorage.removeItem(TOKEN_KEY);
+        toast("Auth failed: " + e.message);
+      }
+    }
+
+    $("connectBtn").onclick = connect;
+    $("refreshBtn").onclick = () => loadAll().then(() => toast("Refreshed"));
+    $("logoutBtn").onclick = () => { localStorage.removeItem(TOKEN_KEY); location.reload(); };
+    $("itemSearchBtn").onclick = loadItems;
+    $("itemKindFilter").onchange = loadItems;
+    $("toggleNewItemBtn").onclick = () => $("newItemForm").classList.toggle("hidden");
+
+    $("saveItemBtn").onclick = async () => {
+      const kind = $("newItemKind").value;
+      const slug = $("newItemSlug").value.trim();
+      const targetPath = $("newItemTarget").value.trim();
+      const content = $("newItemContent").value;
+      if (!slug) return toast("Slug is required");
+      try {
+        await api("/api/items/" + kind + "/" + encodeURIComponent(slug), {
+          method: "PUT",
+          body: JSON.stringify({ content, targetPath, sourceDevice: "web" }),
+        });
+        toast("Saved " + slug);
+        $("newItemForm").classList.add("hidden");
+        await loadAll();
+      } catch (e) { toast(e.message); }
+    };
+
+    $("addMemBtn").onclick = async () => {
+      const content = $("memContent").value.trim();
+      if (!content) return;
+      try {
+        await api("/api/memories", {
+          method: "POST",
+          body: JSON.stringify({ category: $("memCategory").value.trim() || "habit", content, sourceAgent: "web" }),
+        });
+        $("memContent").value = "";
+        toast("Memory saved");
+        await loadAll();
+      } catch (e) { toast(e.message); }
+    };
+
+    $("addTaskBtn").onclick = async () => {
+      const title = $("taskTitle").value.trim();
+      if (!title) return;
+      try {
+        await api("/api/tasks", {
+          method: "POST",
+          body: JSON.stringify({
+            title,
+            project: $("taskProject").value.trim(),
+            status: $("taskStatus").value,
+            notes: $("taskNotes").value.trim(),
+            sourceAgent: "web",
+          }),
+        });
+        $("taskTitle").value = "";
+        $("taskNotes").value = "";
+        toast("Task logged");
+        await loadAll();
+      } catch (e) { toast(e.message); }
+    };
+
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const name = btn.dataset.tab;
+        ["items", "memories", "tasks", "connect"].forEach((t) => {
+          $("tab-" + t).classList.toggle("hidden", t !== name);
+        });
+      };
+    });
+
+    if (getToken()) connect();
+  </script>
+</body>
+</html>`;
+}

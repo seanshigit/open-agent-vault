@@ -1,0 +1,28 @@
+{
+  "name": "open-agent-vault",
+  "version": "0.1.0",
+  "description": "Open-source personal AI asset vault on Cloudflare Workers (D1 + R2): sync local agent skills, rules, habits, knowledge base, and task records across devices via REST, MCP, Web UI, and CLI.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "oav": "./cli/index.mjs"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "db:migrate:local": "wrangler d1 migrations apply open-agent-vault-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply open-agent-vault-db --remote"
+  },
+  "dependencies": {
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0",
+    "wrangler": "^4.176.0"
+  }
+}
