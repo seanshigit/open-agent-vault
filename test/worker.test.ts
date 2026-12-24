@@ -1517,4 +1517,69 @@ describe("Open Agent Vault Worker", () => {
     const delCtx = await app.request("/api/contexts/oav-handoff", { method: "DELETE", headers: auth }, env);
     expect(delCtx.status).toBe(200);
   });
+
+  it("exports full portable AI bundle via GET /api/export/bundle in 1 D1 batch and fails 502 on missing R2 blob", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    // Protected by default-deny auth
+    expect((await app.request("/api/export/bundle", {}, env)).status).toBe(401);
+
+    // Seed 1 item, 1 context, 1 memory, 1 task, 1 project
+    await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      { method: "PUT", headers: auth, body: JSON.stringify({ content: "# Rule Content" }) },
+      env,
+    );
+    await app.request(
+      "/api/contexts/handoff-1",
+      { method: "PUT", headers: auth, body: JSON.stringify({ title: "Handoff 1", content: "Context body" }) },
+      env,
+    );
+    await app.request(
+      "/api/memories",
+      { method: "POST", headers: auth, body: JSON.stringify({ content: "Prefer batch queries", category: "habit" }) },
+      env,
+    );
+    await app.request(
+      "/api/tasks",
+      { method: "POST", headers: auth, body: JSON.stringify({ title: "Ship multi-cloud sync", status: "done" }) },
+      env,
+    );
+    await app.request(
+      "/api/projects/demo-app/sync",
+      { method: "POST", headers: auth, body: JSON.stringify({ files: [{ relPath: "src/index.ts", content: "export const x = 1;" }] }) },
+      env,
+    );
+
+    const beforeBatch = env._getBatchCalls();
+    const res = await app.request("/api/export/bundle?includeProjects=1", { headers: auth }, env);
+    expect(res.status).toBe(200);
+    expect(env._getBatchCalls() - beforeBatch).toBe(1);
+
+    const bundle = (await res.json()) as {
+      items: Array<{ content: string }>;
+      contexts: Array<{ slug: string; markdown: string }>;
+      memories: unknown[];
+      tasks: unknown[];
+      projects: Array<{ slug: string; files: Array<{ content: string }> }>;
+    };
+    expect(bundle.items[0]?.content).toBe("# Rule Content");
+    expect(bundle.contexts[0]?.slug).toBe("handoff-1");
+    expect(bundle.contexts[0]?.markdown).toContain("# Handoff 1");
+    expect(bundle.memories).toHaveLength(1);
+    expect(bundle.tasks).toHaveLength(1);
+    expect(bundle.projects[0]?.slug).toBe("demo-app");
+    expect(bundle.projects[0]?.files[0]?.content).toBe("export const x = 1;");
+
+    // Missing R2 blob fails explicitly with 502
+    env._r2Store.delete("contexts/handoff-1.md");
+    const broken = await app.request("/api/export/bundle", { headers: auth }, env);
+    expect(broken.status).toBe(502);
+
+    // Dashboard Export AI Bundle button exists with zero inline onclick
+    const html = await (await app.request("/", {}, env)).text();
+    expect(html).not.toContain("onclick=");
+    expect(html).toContain('id="exportBundleBtn"');
+  });
 });

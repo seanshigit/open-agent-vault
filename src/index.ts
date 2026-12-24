@@ -38,6 +38,7 @@ import {
   revokeContextShare,
   upsertContext,
 } from "./contexts";
+import { exportVaultBundle } from "./export";
 import { handleMcpRequest } from "./mcp";
 import {
   deleteProject,
@@ -128,6 +129,14 @@ export function createApp() {
   app.get("/api/summary", async (c) => {
     const summary = await getVaultSummary(c.env as VaultEnv);
     return c.json(summary);
+  });
+
+  app.get("/api/export/bundle", async (c) => {
+    const inc = c.req.query("includeProjects");
+    const bundle = await exportVaultBundle(c.env as VaultEnv, {
+      includeProjects: inc === "1" || inc === "true",
+    });
+    return c.json(bundle);
   });
 
   app.get("/api/items", async (c) => {

@@ -4,6 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  VALID_DRIVERS,
+  detectAvailableDrives,
+  formatDriveList,
+  pullContextsFromDrive,
+  pushToDrive,
+  validateDriveName,
+} from "./drives.mjs";
 
 const CONFIG_PATH = path.join(os.homedir(), ".open-agent-vault.json");
 const STATE_PATH = path.join(os.homedir(), ".open-agent-vault-state.json");
@@ -885,6 +893,126 @@ async function cmdContext(sub, rest, flags) {
   throw new Error("Usage: oav context <save|list|get|share|export> ...");
 }
 
+function saveConfig(cfg) {
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+}
+
+async function cmdDrive(sub, rest, flags) {
+  if (sub === "detect") {
+    const detected = detectAvailableDrives();
+    if (!detected.length) {
+      console.log("No local cloud drives or supported CLIs detected.");
+      console.log("You can still connect any WebDAV / Alist / OpenList / 坚果云 / Nextcloud drive:");
+      console.log('  oav drive add alist --driver webdav --url "https://alist.example.com/dav/OpenAgentVault" --user admin --pass "<token>"');
+      return;
+    }
+    console.log("Detected cloud drives & open-source CLIs:\n");
+    for (const d of detected) {
+      console.log(`  [${d.driver}] ${d.label}`);
+      console.log(`    ${d.suggestion}\n`);
+    }
+    return;
+  }
+
+  const cfg = loadConfig();
+  cfg.drives = Array.isArray(cfg.drives) ? cfg.drives : [];
+
+  if (sub === "list") {
+    console.log(formatDriveList(cfg.drives));
+    return;
+  }
+
+  if (sub === "add") {
+    const name = validateDriveName(rest[0]);
+    const driver = String(flags.driver || "");
+    if (!VALID_DRIVERS.has(driver)) {
+      throw new Error("Usage: oav drive add <name> --driver local|webdav|rclone|aliyunpan|baidupcs [...]");
+    }
+    const entry = { name, driver };
+    if (driver === "local") {
+      if (!flags.path) throw new Error("--path <dir> is required for local driver");
+      entry.path = String(flags.path);
+    } else if (driver === "webdav") {
+      if (!flags.url) throw new Error("--url <webdav-url> is required for webdav driver");
+      entry.url = String(flags.url).replace(/\/+$/, "");
+      if (flags.user) entry.user = String(flags.user);
+      if (flags.pass) entry.pass = String(flags.pass);
+      if (flags.token) entry.token = String(flags.token);
+    } else {
+      if (!flags.remote) throw new Error("--remote <remote-path> is required for CLI driver");
+      entry.remote = String(flags.remote);
+      if (flags.bin) entry.bin = String(flags.bin);
+    }
+    cfg.drives = cfg.drives.filter((d) => d.name !== name);
+    cfg.drives.push(entry);
+    saveConfig(cfg);
+    console.log(`Saved drive '${name}' (${driver}).`);
+    return;
+  }
+
+  if (sub === "remove") {
+    const name = validateDriveName(rest[0]);
+    const before = cfg.drives.length;
+    cfg.drives = cfg.drives.filter((d) => d.name !== name);
+    if (cfg.drives.length === before) throw new Error(`Drive '${name}' not found`);
+    saveConfig(cfg);
+    console.log(`Removed drive '${name}'.`);
+    return;
+  }
+
+  if (sub === "push") {
+    const targets = flags.all
+      ? cfg.drives
+      : rest[0]
+        ? cfg.drives.filter((d) => d.name === rest[0])
+        : cfg.drives.length === 1
+          ? cfg.drives
+          : [];
+    if (!targets.length) {
+      throw new Error("Specify a configured drive name or pass --all (run 'oav drive list' to inspect).");
+    }
+    const qs = flags["include-projects"] ? "?includeProjects=1" : "";
+    const bundle = await apiRequest(cfg, `/api/export/bundle${qs}`);
+    for (const drive of targets) {
+      const res = await pushToDrive(drive, bundle);
+      console.log(`Pushed to drive '${drive.name}' (${drive.driver}): ${res.written} file(s) synced.`);
+    }
+    return;
+  }
+
+  if (sub === "pull") {
+    const drive = rest[0]
+      ? cfg.drives.find((d) => d.name === rest[0])
+      : cfg.drives.length === 1
+        ? cfg.drives[0]
+        : null;
+    if (!drive) {
+      throw new Error("Specify a configured drive name (run 'oav drive list' to inspect).");
+    }
+    const pulled = await pullContextsFromDrive(drive);
+    let synced = 0;
+    for (const ctx of pulled) {
+      if (!ctx.content) continue;
+      await apiRequest(cfg, `/api/contexts/${encodeURIComponent(ctx.slug)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          title: ctx.title,
+          summary: ctx.summary,
+          project: ctx.project,
+          sourceAgent: ctx.sourceAgent || `drive:${drive.name}`,
+          tags: ctx.tags,
+          content: ctx.content,
+        }),
+      });
+      synced += 1;
+    }
+    console.log(`Pulled ${synced} context(s) from drive '${drive.name}' into Cloudflare Vault.`);
+    return;
+  }
+
+  throw new Error("Usage: oav drive <detect|add|list|remove|push|pull> ...");
+}
+
 async function main() {
   const { positionals, flags } = parseFlags(process.argv.slice(2));
   const [cmd, sub, ...rest] = positionals;
@@ -914,6 +1042,9 @@ async function main() {
     case "context":
       await cmdContext(sub || "list", rest, flags);
       break;
+    case "drive":
+      await cmdDrive(sub || "list", rest, flags);
+      break;
     default:
       console.log(`Open Agent Vault CLI (oav)
 
@@ -935,7 +1066,12 @@ Commands:
   oav context list [query]                         List saved AI contexts
   oav context get <slug> [--raw]                   Fetch context JSON or raw Markdown
   oav context share <slug> [--revoke]              Generate or revoke read-only AI URL
-  oav context export <dir>                         Export all contexts + _INDEX.md to any cloud drive`);
+  oav context export <dir>                         Export all contexts + _INDEX.md to any cloud drive
+  oav drive detect                                 Auto-detect mounted cloud drives & CLIs
+  oav drive add <name> --driver <type> [...]       Register a cloud drive bridge
+  oav drive list / remove <name>                   Manage configured cloud drives
+  oav drive push [name] [--all] [--include-projects] Sync portable AI bundle to cloud drive(s)
+  oav drive pull [name]                            Pull contexts from cloud drive into Vault`);
   }
 }
 

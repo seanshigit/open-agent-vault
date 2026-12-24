@@ -148,6 +148,7 @@ export function renderDashboardHtml(vaultName: string): string {
       <span class="badge">Cloudflare Workers · D1 + R2 · MCP</span>
     </div>
     <div class="row">
+      <button id="exportBundleBtn" class="secondary hidden">Export AI Bundle</button>
       <button id="refreshBtn" class="secondary hidden">Refresh</button>
       <button id="logoutBtn" class="secondary hidden">Disconnect</button>
     </div>
@@ -362,7 +363,9 @@ export function renderDashboardHtml(vaultName: string): string {
         "npx oav init --url " + origin + " --token <YOUR_VAULT_API_KEY>\\n" +
         "npx oav status\\n" +
         "npx oav push\\n" +
-        "npx oav pull";
+        "npx oav pull\\n" +
+        "npx oav drive detect\\n" +
+        "npx oav drive push --all";
     }
 
     async function loadItems() {
@@ -594,6 +597,7 @@ export function renderDashboardHtml(vaultName: string): string {
         await loadAll();
         $("authCard").classList.add("hidden");
         $("app").classList.remove("hidden");
+        $("exportBundleBtn").classList.remove("hidden");
         $("refreshBtn").classList.remove("hidden");
         $("logoutBtn").classList.remove("hidden");
       } catch (e) {
@@ -603,6 +607,19 @@ export function renderDashboardHtml(vaultName: string): string {
     }
 
     $("connectBtn").onclick = connect;
+    $("exportBundleBtn").onclick = async () => {
+      try {
+        const bundle = await api("/api/export/bundle");
+        const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "open-agent-vault-bundle.json";
+        a.click();
+        URL.revokeObjectURL(url);
+        toast("Exported AI bundle JSON");
+      } catch (e) { toast(e.message); }
+    };
     $("refreshBtn").onclick = () => loadAll().then(() => toast("Refreshed"));
     $("logoutBtn").onclick = () => { localStorage.removeItem(TOKEN_KEY); location.reload(); };
     $("itemSearchBtn").onclick = loadItems;
