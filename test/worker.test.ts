@@ -38,13 +38,18 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
   } as unknown as R2Bucket;
 
   const VAULT_DB = {
-    async batch(statements: unknown[]) {
+    async batch(statements: Array<{ _exec: () => Promise<{ results?: unknown[]; meta?: { changes: number } }> }>) {
       batchCalls += 1;
       if (failNextBatch) {
         failNextBatch = false;
         throw new Error("Simulated transient D1 batch failure");
       }
-      return statements.map(() => ({ success: true, results: [] }));
+      const out = [];
+      for (const s of statements) {
+        const res = await s._exec();
+        out.push({ success: true, results: res.results ?? [], meta: res.meta ?? { changes: 0 } });
+      }
+      return out;
     },
     prepare(sql: string) {
       let args: unknown[] = [];
@@ -52,6 +57,16 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
         bind(...values: unknown[]) {
           args = values;
           return stmt;
+        },
+        async _exec() {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+          if (/^CREATE\s+(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS/i.test(normalized)) {
+            return { results: [], meta: { changes: 0 } };
+          }
+          if (normalized.startsWith("SELECT")) {
+            return stmt.all();
+          }
+          return stmt.run();
         },
         async first<T>() {
           const normalized = sql.replace(/\s+/g, " ").trim();
@@ -74,6 +89,10 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
         },
         async all<T>() {
           const normalized = sql.replace(/\s+/g, " ").trim();
+          if (normalized.startsWith("SELECT * FROM vault_items WHERE kind = ? AND slug = ?")) {
+            const row = tables.vault_items.get(`${args[0]}:${args[1]}`);
+            return { results: (row ? [row] : []) as T[] };
+          }
           if (normalized.startsWith("SELECT kind, COUNT(*) as count FROM vault_items")) {
             const counts = new Map<string, number>();
             for (const row of tables.vault_items.values()) {
@@ -84,10 +103,24 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
               results: Array.from(counts.entries()).map(([kind, count]) => ({ kind, count })) as T[],
             };
           }
-          if (normalized.startsWith("SELECT * FROM vault_items")) {
+          if (normalized.startsWith("SELECT COUNT(*) as count FROM memories")) {
+            return { results: [{ count: tables.memories.size }] as T[] };
+          }
+          if (normalized.startsWith("SELECT COUNT(*) as count FROM tasks")) {
+            return { results: [{ count: tables.tasks.size }] as T[] };
+          }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM vault_items")) {
             let rows = Array.from(tables.vault_items.values());
             if (normalized.includes("kind = ?")) {
               rows = rows.filter((r) => r.kind === args[0]);
+            }
+            const omitsPreview = !normalized.startsWith("SELECT *") && !normalized.includes("preview");
+            if (omitsPreview) {
+              rows = rows.map((r) => {
+                const copy = { ...r };
+                delete copy.preview;
+                return copy;
+              });
             }
             return { results: rows as T[] };
           }
@@ -657,10 +690,10 @@ describe("Open Agent Vault Worker", () => {
     expect(failed.status).toBe(500);
     expect(env._getBatchCalls()).toBe(1);
 
-    // Next authenticated request retries and succeeds
+    // Next authenticated request retries and succeeds (1 failed bootstrap + 1 succeeded bootstrap + 1 batched summary)
     const ok1 = await app.request("/api/summary", { headers: auth }, env);
     expect(ok1.status).toBe(200);
-    expect(env._getBatchCalls()).toBe(2);
+    expect(env._getBatchCalls()).toBe(3);
 
     // Subsequent authenticated requests reuse the memoized schema promise
     const ok2 = await app.request("/api/items", { headers: auth }, env);
@@ -671,6 +704,107 @@ describe("Open Agent Vault Worker", () => {
       env,
     );
     expect(mcpPing.status).toBe(200);
-    expect(env._getBatchCalls()).toBe(2);
+    expect(env._getBatchCalls()).toBe(3); // 1 failed bootstrap + 1 succeeded bootstrap + 1 batched summary
+  });
+
+  it("supports batch /api/sync/pull, compact /api/items?compact=1, and batched /api/sync/push", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    // Batch push 2 clean items + 1 secret-blocked item
+    const pushRes = await app.request(
+      "/api/sync/push",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          device: "dev-1",
+          items: [
+            { kind: "rule", slug: "codex/AGENTS.md", content: "# Codex Rule", targetPath: "~/.codex/AGENTS.md" },
+            { kind: "skill", slug: "s1/SKILL.md", content: "# Skill 1", targetPath: "~/.agents/skills/s1/SKILL.md" },
+            { kind: "rule", slug: "leak.md", content: "token=ghp_1234567890abcdefghijklmnop" },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(pushRes.status).toBe(200);
+    expect(await pushRes.json()).toMatchObject({
+      results: [
+        { kind: "rule", slug: "codex/AGENTS.md", version: 1, unchanged: false },
+        { kind: "skill", slug: "s1/SKILL.md", version: 1, unchanged: false },
+      ],
+      blocked: [{ slug: "leak.md" }],
+      conflicts: [],
+    });
+
+    // Compact list omits preview; default list preserves preview
+    const compactRes = await app.request("/api/items?compact=1", { headers: auth }, env);
+    const compactData = (await compactRes.json()) as { items: Array<{ preview: string }> };
+    expect(compactData.items).toHaveLength(2);
+    expect(compactData.items.every((i) => i.preview === "")).toBe(true);
+
+    const fullRes = await app.request("/api/items", { headers: auth }, env);
+    const fullData = (await fullRes.json()) as { items: Array<{ preview: string }> };
+    expect(fullData.items.every((i) => i.preview.length > 0)).toBe(true);
+
+    // Summary runs in a single D1 batch call
+    const beforeSummary = env._getBatchCalls();
+    const summaryRes = await app.request("/api/summary", { headers: auth }, env);
+    expect(summaryRes.status).toBe(200);
+    expect(await summaryRes.json()).toMatchObject({ counts: { rules: 1, skills: 1 } });
+    expect(env._getBatchCalls() - beforeSummary).toBe(1);
+
+    // Batch pull returns found items + missing keys
+    const pullRes = await app.request(
+      "/api/sync/pull",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          items: [
+            { kind: "rule", slug: "codex/AGENTS.md" },
+            { kind: "skill", slug: "s1/SKILL.md" },
+            { kind: "skill", slug: "nonexistent/SKILL.md" },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(pullRes.status).toBe(200);
+    expect(await pullRes.json()).toMatchObject({
+      items: [
+        { kind: "rule", slug: "codex/AGENTS.md", content: "# Codex Rule" },
+        { kind: "skill", slug: "s1/SKILL.md", content: "# Skill 1" },
+      ],
+      missing: [{ kind: "skill", slug: "nonexistent/SKILL.md" }],
+    });
+
+    // Batch pull rejects > 25 items
+    const tooMany = await app.request(
+      "/api/sync/pull",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          items: Array.from({ length: 26 }, (_, i) => ({ kind: "skill", slug: `s${i}/SKILL.md` })),
+        }),
+      },
+      env,
+    );
+    expect(tooMany.status).toBe(400);
+
+    // Batch pull fails with 502 if a found row's R2 blob is missing
+    env._r2Store.delete("skill/s1/SKILL.md");
+    const missingBlob = await app.request(
+      "/api/sync/pull",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ items: [{ kind: "skill", slug: "s1/SKILL.md" }] }),
+      },
+      env,
+    );
+    expect(missingBlob.status).toBe(502);
   });
 });

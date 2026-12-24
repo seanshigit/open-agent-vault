@@ -282,7 +282,7 @@ function mapItemRow(row: VaultItemRow): VaultItemMeta {
     sha256: row.sha256,
     sizeBytes: row.size_bytes,
     r2Key: row.r2_key,
-    preview: row.preview,
+    preview: row.preview ?? "",
     sourceDevice: row.source_device,
     version: row.version,
     updatedAt: row.updated_at,
@@ -325,9 +325,12 @@ export function normalizeSlug(slug: string): string {
     .replace(/[^a-zA-Z0-9._/-]/g, "-");
 }
 
+const COMPACT_ITEM_COLUMNS =
+  "id, kind, slug, title, target_path, tags, sha256, size_bytes, r2_key, source_device, version, updated_at, created_at";
+
 export async function listVaultItems(
   env: VaultEnv,
-  opts: { kind?: VaultItemKind; query?: string; limit?: number } = {},
+  opts: { kind?: VaultItemKind; query?: string; limit?: number; compact?: boolean } = {},
 ): Promise<VaultItemMeta[]> {
   const clauses: string[] = [];
   const binds: unknown[] = [];
@@ -344,14 +347,57 @@ export async function listVaultItems(
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   binds.push(clampLimit(opts.limit));
+  const cols = opts.compact ? COMPACT_ITEM_COLUMNS : "*";
 
   const result = await env.VAULT_DB.prepare(
-    `SELECT * FROM vault_items ${where} ORDER BY updated_at DESC LIMIT ?`,
+    `SELECT ${cols} FROM vault_items ${where} ORDER BY updated_at DESC LIMIT ?`,
   )
     .bind(...binds)
     .all<VaultItemRow>();
 
   return (result.results ?? []).map(mapItemRow);
+}
+
+export async function batchGetVaultItems(
+  env: VaultEnv,
+  keys: Array<{ kind: VaultItemKind; slug: string }>,
+): Promise<{
+  items: VaultItemWithContent[];
+  missing: Array<{ kind: VaultItemKind; slug: string }>;
+}> {
+  if (keys.length === 0) return { items: [], missing: [] };
+
+  const normalized = keys.map((k) => ({ kind: k.kind, slug: normalizeSlug(k.slug) }));
+  const batchRes = await env.VAULT_DB.batch<VaultItemRow>(
+    normalized.map((k) =>
+      env.VAULT_DB.prepare("SELECT * FROM vault_items WHERE kind = ? AND slug = ?").bind(
+        k.kind,
+        k.slug,
+      ),
+    ),
+  );
+
+  const found: VaultItemRow[] = [];
+  const missing: Array<{ kind: VaultItemKind; slug: string }> = [];
+  for (let i = 0; i < normalized.length; i += 1) {
+    const row = batchRes[i]?.results?.[0];
+    if (row) found.push(row);
+    else missing.push(normalized[i]!);
+  }
+
+  const items = await Promise.all(
+    found.map(async (row) => {
+      const obj = await env.VAULT_BUCKET.get(row.r2_key);
+      if (!obj) {
+        throw new VaultStorageError(
+          `Missing blob in R2 for ${row.kind}/${row.slug} (${row.r2_key})`,
+        );
+      }
+      return { ...mapItemRow(row), content: await obj.text() };
+    }),
+  );
+
+  return { items, missing };
 }
 
 export async function getVaultItem(
@@ -513,6 +559,193 @@ export async function upsertVaultItem(
     },
     unchanged: false,
   };
+}
+
+export interface BatchUpsertInput {
+  kind: VaultItemKind;
+  slug: string;
+  title?: string;
+  content: string;
+  targetPath?: string;
+  tags?: string[];
+  expectedSha256?: string;
+}
+
+export async function batchUpsertVaultItems(
+  env: VaultEnv,
+  entries: BatchUpsertInput[],
+  opts: { device: string; force?: boolean; blockedCount?: number },
+): Promise<{
+  results: Array<{ slug: string; kind: VaultItemKind; version: number; unchanged: boolean }>;
+  conflicts: Array<{
+    slug: string;
+    kind: VaultItemKind;
+    currentSha256: string;
+    currentVersion: number;
+  }>;
+}> {
+  const now = new Date().toISOString();
+  const encoder = new TextEncoder();
+  const results: Array<{ slug: string; kind: VaultItemKind; version: number; unchanged: boolean }> = [];
+  const conflicts: Array<{
+    slug: string;
+    kind: VaultItemKind;
+    currentSha256: string;
+    currentVersion: number;
+  }> = [];
+
+  const prepared = await Promise.all(
+    entries.map(async (entry) => {
+      const cleanSlug = normalizeSlug(entry.slug);
+      if (!cleanSlug) throw new VaultInputError("slug is required");
+      const targetPath = validateTargetPath(entry.targetPath);
+      const digest = await sha256Hex(entry.content);
+      return {
+        kind: entry.kind,
+        cleanSlug,
+        title: entry.title?.trim() || cleanSlug,
+        content: entry.content,
+        targetPath,
+        tagsJson: JSON.stringify(entry.tags ?? []),
+        digest,
+        sizeBytes: encoder.encode(entry.content).byteLength,
+        r2Key: `${entry.kind}/${cleanSlug}`,
+        preview: entry.content.slice(0, 600),
+        expectedSha256: entry.expectedSha256,
+      };
+    }),
+  );
+
+  const existingByIndex =
+    prepared.length > 0
+      ? await env.VAULT_DB.batch<VaultItemRow>(
+          prepared.map((p) =>
+            env.VAULT_DB.prepare("SELECT * FROM vault_items WHERE kind = ? AND slug = ?").bind(
+              p.kind,
+              p.cleanSlug,
+            ),
+          ),
+        )
+      : [];
+
+  const toWrite: Array<{
+    item: (typeof prepared)[number];
+    existing: VaultItemRow | undefined;
+    id: string;
+    version: number;
+  }> = [];
+
+  for (let i = 0; i < prepared.length; i += 1) {
+    const p = prepared[i]!;
+    const existing = existingByIndex[i]?.results?.[0];
+
+    if (
+      existing &&
+      !opts.force &&
+      p.expectedSha256 !== undefined &&
+      existing.sha256 !== p.expectedSha256 &&
+      existing.sha256 !== p.digest
+    ) {
+      conflicts.push({
+        slug: p.cleanSlug,
+        kind: p.kind,
+        currentSha256: existing.sha256,
+        currentVersion: existing.version,
+      });
+      continue;
+    }
+
+    if (existing && existing.sha256 === p.digest && existing.target_path === p.targetPath) {
+      results.push({
+        slug: existing.slug,
+        kind: existing.kind,
+        version: existing.version,
+        unchanged: true,
+      });
+      continue;
+    }
+
+    const id = existing?.id ?? crypto.randomUUID();
+    const version = existing ? existing.version + 1 : 1;
+    toWrite.push({ item: p, existing, id, version });
+    results.push({
+      slug: p.cleanSlug,
+      kind: p.kind,
+      version,
+      unchanged: false,
+    });
+  }
+
+  if (toWrite.length > 0) {
+    await Promise.all(
+      toWrite.map(({ item }) =>
+        env.VAULT_BUCKET.put(item.r2Key, item.content, {
+          httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+          customMetadata: {
+            kind: item.kind,
+            slug: item.cleanSlug,
+            sha256: item.digest,
+          },
+        }),
+      ),
+    );
+  }
+
+  const updatedCount = toWrite.length;
+  const unchangedCount = results.length - updatedCount;
+  const syncSummary = `updated=${updatedCount}, unchanged=${unchangedCount}, blocked=${opts.blockedCount ?? 0}, conflicts=${conflicts.length}`;
+
+  const writeStmts: D1PreparedStatement[] = toWrite.map(({ item, existing, id, version }) =>
+    existing
+      ? env.VAULT_DB.prepare(
+          `UPDATE vault_items
+           SET title = ?, target_path = ?, tags = ?, sha256 = ?, size_bytes = ?,
+               r2_key = ?, preview = ?, source_device = ?, version = ?, updated_at = ?
+           WHERE id = ?`,
+        ).bind(
+          item.title,
+          item.targetPath,
+          item.tagsJson,
+          item.digest,
+          item.sizeBytes,
+          item.r2Key,
+          item.preview,
+          opts.device,
+          version,
+          now,
+          id,
+        )
+      : env.VAULT_DB.prepare(
+          `INSERT INTO vault_items (
+            id, kind, slug, title, target_path, tags, sha256, size_bytes,
+            r2_key, preview, source_device, version, updated_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        ).bind(
+          id,
+          item.kind,
+          item.cleanSlug,
+          item.title,
+          item.targetPath,
+          item.tagsJson,
+          item.digest,
+          item.sizeBytes,
+          item.r2Key,
+          item.preview,
+          opts.device,
+          now,
+          now,
+        ),
+  );
+
+  writeStmts.push(
+    env.VAULT_DB.prepare(
+      "INSERT INTO sync_events (id, device, action, summary, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).bind(crypto.randomUUID(), opts.device, "push", syncSummary, now),
+  );
+
+  await env.VAULT_DB.batch(writeStmts);
+
+  return { results, conflicts };
 }
 
 export async function deleteVaultItem(
@@ -725,32 +958,32 @@ export async function getVaultSummary(env: VaultEnv): Promise<{
   };
   recentSyncs: SyncEventRecord[];
 }> {
-  const [itemCounts, memCount, taskCount, syncRows] = await Promise.all([
-    env.VAULT_DB.prepare("SELECT kind, COUNT(*) as count FROM vault_items GROUP BY kind").all<{
-      kind: VaultItemKind;
-      count: number;
-    }>(),
-    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM memories").first<{ count: number }>(),
-    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM tasks").first<{ count: number }>(),
-    env.VAULT_DB.prepare("SELECT * FROM sync_events ORDER BY created_at DESC LIMIT 10").all<SyncEventRow>(),
+  const [itemCounts, memCount, taskCount, syncRows] = await env.VAULT_DB.batch([
+    env.VAULT_DB.prepare("SELECT kind, COUNT(*) as count FROM vault_items GROUP BY kind"),
+    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM memories"),
+    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM tasks"),
+    env.VAULT_DB.prepare("SELECT * FROM sync_events ORDER BY created_at DESC LIMIT 10"),
   ]);
 
   const byKind: Record<VaultItemKind, number> = { skill: 0, rule: 0, knowledge: 0 };
-  for (const row of itemCounts.results ?? []) {
+  for (const row of (itemCounts?.results ?? []) as Array<{ kind: VaultItemKind; count: number }>) {
     if (row.kind in byKind) {
       byKind[row.kind] = Number(row.count);
     }
   }
+
+  const memTotal = ((memCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
+  const taskTotal = ((taskCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
 
   return {
     counts: {
       skills: byKind.skill,
       rules: byKind.rule,
       knowledge: byKind.knowledge,
-      memories: Number(memCount?.count ?? 0),
-      tasks: Number(taskCount?.count ?? 0),
+      memories: Number(memTotal),
+      tasks: Number(taskTotal),
     },
-    recentSyncs: (syncRows.results ?? []).map((r) => ({
+    recentSyncs: ((syncRows?.results ?? []) as SyncEventRow[]).map((r) => ({
       id: r.id,
       device: r.device,
       action: r.action,

@@ -5,6 +5,8 @@ import {
   VaultConflictError,
   VaultInputError,
   VaultStorageError,
+  batchGetVaultItems,
+  batchUpsertVaultItems,
   createMemory,
   deleteMemory,
   deleteTask,
@@ -18,7 +20,6 @@ import {
   listTasks,
   listVaultItems,
   normalizeSlug,
-  recordSyncEvent,
   upsertTask,
   upsertVaultItem,
   validateTargetPath,
@@ -94,10 +95,12 @@ export function createApp() {
     if (kindParam && !isKind(kindParam)) {
       return c.json({ error: "Invalid kind (expected skill, rule, or knowledge)" }, 400);
     }
+    const compactParam = c.req.query("compact");
     const items = await listVaultItems(c.env as VaultEnv, {
       kind: isKind(kindParam) ? kindParam : undefined,
       query: c.req.query("q"),
       limit: Number(c.req.query("limit") || 100),
+      compact: compactParam === "1" || compactParam === "true",
     });
     return c.json({ items });
   });
@@ -155,6 +158,29 @@ export function createApp() {
     return c.json({ deleted: true });
   });
 
+  app.post("/api/sync/pull", async (c) => {
+    const body = await c.req.json<{
+      items?: Array<{ kind: VaultItemKind; slug: string }>;
+    }>();
+
+    const items = body.items ?? [];
+    if (!Array.isArray(items) || items.length === 0) {
+      return c.json({ error: "items array is required" }, 400);
+    }
+    if (items.length > 25) {
+      return c.json({ error: "Maximum 25 items per /api/sync/pull request" }, 400);
+    }
+
+    for (const entry of items) {
+      if (!isKind(entry?.kind) || typeof entry.slug !== "string" || !normalizeSlug(entry.slug)) {
+        return c.json({ error: "Each item requires valid kind and slug" }, 400);
+      }
+    }
+
+    const result = await batchGetVaultItems(c.env as VaultEnv, items);
+    return c.json(result);
+  });
+
   app.post("/api/sync/push", async (c) => {
     const body = await c.req.json<{
       device?: string;
@@ -191,13 +217,7 @@ export function createApp() {
 
     const device = body.device?.trim() || "cli";
     const blocked: Array<{ slug: string; secrets: ReturnType<typeof scanForSecrets> }> = [];
-    const conflicts: Array<{
-      slug: string;
-      kind: VaultItemKind;
-      currentSha256: string;
-      currentVersion: number;
-    }> = [];
-    const results: Array<{ slug: string; kind: VaultItemKind; version: number; unchanged: boolean }> = [];
+    const cleanItems: typeof items = [];
 
     for (const entry of items) {
       if (!body.allowSecrets) {
@@ -207,46 +227,16 @@ export function createApp() {
           continue;
         }
       }
-      try {
-        const saved = await upsertVaultItem(c.env as VaultEnv, {
-          kind: entry.kind,
-          slug: entry.slug,
-          title: entry.title,
-          content: entry.content,
-          targetPath: entry.targetPath,
-          tags: entry.tags,
-          sourceDevice: device,
-          expectedSha256: entry.expectedSha256,
-          force: Boolean(body.force),
-        });
-        results.push({
-          slug: saved.item.slug,
-          kind: saved.item.kind,
-          version: saved.item.version,
-          unchanged: saved.unchanged,
-        });
-      } catch (err) {
-        if (err instanceof VaultConflictError) {
-          conflicts.push({
-            slug: err.slug,
-            kind: err.kind,
-            currentSha256: err.currentSha256,
-            currentVersion: err.currentVersion,
-          });
-          continue;
-        }
-        throw err;
-      }
+      cleanItems.push(entry);
     }
 
-    const updatedCount = results.filter((r) => !r.unchanged).length;
-    await recordSyncEvent(
-      c.env as VaultEnv,
+    const { results, conflicts } = await batchUpsertVaultItems(c.env as VaultEnv, cleanItems, {
       device,
-      "push",
-      `updated=${updatedCount}, unchanged=${results.length - updatedCount}, blocked=${blocked.length}, conflicts=${conflicts.length}`,
-    );
+      force: Boolean(body.force),
+      blockedCount: blocked.length,
+    });
 
+    const updatedCount = results.filter((r) => !r.unchanged).length;
     console.log(
       JSON.stringify({
         event: "vault_sync_push",

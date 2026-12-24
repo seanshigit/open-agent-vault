@@ -223,10 +223,13 @@ async function cmdInit(flags) {
   console.log(`Initialized ${CONFIG_PATH} (connected to ${health.service})`);
 }
 
+const PUSH_CHUNK_SIZE = 20;
+const PULL_CHUNK_SIZE = 25;
+
 async function cmdStatus() {
   const cfg = loadConfig();
   const local = discoverLocalAssets(cfg);
-  const { items: remote } = await apiRequest(cfg, "/api/items?limit=500");
+  const { items: remote } = await apiRequest(cfg, "/api/items?limit=500&compact=1");
   const remoteMap = new Map(remote.map((r) => [`${r.kind}:${r.slug}`, r]));
 
   let synced = 0;
@@ -260,7 +263,7 @@ async function cmdPush(flags) {
     return;
   }
 
-  const { items: remote } = await apiRequest(cfg, "/api/items?limit=500");
+  const { items: remote } = await apiRequest(cfg, "/api/items?limit=500&compact=1");
   const remoteMap = new Map(remote.map((r) => [`${r.kind}:${r.slug}`, r.sha256]));
   const changed = local.filter((a) => remoteMap.get(`${a.kind}:${a.slug}`) !== a.sha256);
 
@@ -275,41 +278,51 @@ async function cmdPush(flags) {
 
   const batch = flags.force ? local : changed;
   const localShaMap = new Map(batch.map((a) => [`${a.kind}:${a.slug}`, a.sha256]));
-  const res = await apiRequest(cfg, "/api/sync/push", {
-    method: "POST",
-    body: JSON.stringify({
-      device: cfg.device || os.hostname(),
-      allowSecrets: Boolean(flags["allow-secrets"]),
-      force: Boolean(flags.force),
-      items: batch.map(({ kind, slug, title, content, targetPath }) => ({
-        kind,
-        slug,
-        title,
-        content,
-        targetPath,
-        expectedSha256: flags.force ? undefined : (state[`${kind}:${slug}`] ?? ""),
-      })),
-    }),
-  });
+  const allResults = [];
+  const allBlocked = [];
+  const allConflicts = [];
 
-  for (const r of res.results || []) {
+  for (let i = 0; i < batch.length; i += PUSH_CHUNK_SIZE) {
+    const chunk = batch.slice(i, i + PUSH_CHUNK_SIZE);
+    const res = await apiRequest(cfg, "/api/sync/push", {
+      method: "POST",
+      body: JSON.stringify({
+        device: cfg.device || os.hostname(),
+        allowSecrets: Boolean(flags["allow-secrets"]),
+        force: Boolean(flags.force),
+        items: chunk.map(({ kind, slug, title, content, targetPath }) => ({
+          kind,
+          slug,
+          title,
+          content,
+          targetPath,
+          expectedSha256: flags.force ? undefined : (state[`${kind}:${slug}`] ?? ""),
+        })),
+      }),
+    });
+    if (res.results?.length) allResults.push(...res.results);
+    if (res.blocked?.length) allBlocked.push(...res.blocked);
+    if (res.conflicts?.length) allConflicts.push(...res.conflicts);
+  }
+
+  for (const r of allResults) {
     const key = `${r.kind}:${r.slug}`;
     const sha = localShaMap.get(key);
     if (sha) state[key] = sha;
   }
   saveSyncState(state);
 
-  const updated = res.results.filter((r) => !r.unchanged).length;
-  console.log(`Pushed ${updated} updated, ${res.results.length - updated} unchanged.`);
-  if (res.blocked?.length) {
-    console.warn(`Blocked ${res.blocked.length} file(s) containing secret patterns:`);
-    for (const b of res.blocked) {
+  const updated = allResults.filter((r) => !r.unchanged).length;
+  console.log(`Pushed ${updated} updated, ${allResults.length - updated} unchanged.`);
+  if (allBlocked.length) {
+    console.warn(`Blocked ${allBlocked.length} file(s) containing secret patterns:`);
+    for (const b of allBlocked) {
       console.warn(`  - ${b.slug}: ${b.secrets.map((s) => `${s.rule}@L${s.line}`).join(", ")}`);
     }
   }
-  if (res.conflicts?.length) {
-    console.error(`Conflicts detected on ${res.conflicts.length} file(s) (remote changed since last sync):`);
-    for (const c of res.conflicts) {
+  if (allConflicts.length) {
+    console.error(`Conflicts detected on ${allConflicts.length} file(s) (remote changed since last sync):`);
+    for (const c of allConflicts) {
       console.error(
         `  - ${c.kind}/${c.slug} (remote v${c.currentVersion}, sha ${c.currentSha256.slice(0, 12)}). Run 'oav pull' or 'oav push --force'.`,
       );
@@ -321,11 +334,12 @@ async function cmdPush(flags) {
 async function cmdPull(flags) {
   const cfg = loadConfig();
   const state = loadSyncState();
-  const { items } = await apiRequest(cfg, "/api/items?limit=500");
+  const { items } = await apiRequest(cfg, "/api/items?limit=500&compact=1");
   let written = 0;
   let skipped = 0;
   let conflicts = 0;
   let blocked = 0;
+  const toFetch = [];
 
   for (const meta of items) {
     if (!meta.targetPath) {
@@ -342,7 +356,8 @@ async function cmdPull(flags) {
     }
 
     const key = `${meta.kind}:${meta.slug}`;
-    if (fs.existsSync(abs)) {
+    const exists = fs.existsSync(abs);
+    if (exists) {
       const current = fs.readFileSync(abs, "utf8");
       const localSha = sha256(current);
       if (localSha === meta.sha256) {
@@ -357,21 +372,39 @@ async function cmdPull(flags) {
         );
         continue;
       }
-      if (!flags["no-backup"]) {
-        fs.copyFileSync(abs, `${abs}.bak`);
-      }
-    } else {
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
     }
 
-    const { item } = await apiRequest(
-      cfg,
-      `/api/items/${meta.kind}/${encodeURIComponent(meta.slug)}`,
-    );
-    fs.writeFileSync(abs, item.content, "utf8");
-    state[key] = meta.sha256;
-    written += 1;
-    console.log(`  [pulled] ${meta.kind}/${meta.slug} -> ${meta.targetPath}`);
+    toFetch.push({ meta, abs, key, exists });
+  }
+
+  for (let i = 0; i < toFetch.length; i += PULL_CHUNK_SIZE) {
+    const chunk = toFetch.slice(i, i + PULL_CHUNK_SIZE);
+    const { items: fetched } = await apiRequest(cfg, "/api/sync/pull", {
+      method: "POST",
+      body: JSON.stringify({
+        items: chunk.map(({ meta }) => ({ kind: meta.kind, slug: meta.slug })),
+      }),
+    });
+    const fetchedMap = new Map(fetched.map((it) => [`${it.kind}:${it.slug}`, it]));
+
+    for (const entry of chunk) {
+      const item = fetchedMap.get(entry.key);
+      if (!item) {
+        skipped += 1;
+        continue;
+      }
+      if (entry.exists) {
+        if (!flags["no-backup"]) {
+          fs.copyFileSync(entry.abs, `${entry.abs}.bak`);
+        }
+      } else {
+        fs.mkdirSync(path.dirname(entry.abs), { recursive: true });
+      }
+      fs.writeFileSync(entry.abs, item.content, "utf8");
+      state[entry.key] = entry.meta.sha256;
+      written += 1;
+      console.log(`  [pulled] ${entry.meta.kind}/${entry.meta.slug} -> ${entry.meta.targetPath}`);
+    }
   }
 
   saveSyncState(state);
