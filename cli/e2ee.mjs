@@ -6,6 +6,31 @@ const SALT_BYTES = 16;
 const IV_BYTES = 12;
 const KEY_BYTES = 32;
 const AUTH_TAG_BYTES = 16;
+const MAX_KEY_CACHE_ENTRIES = 64;
+
+const derivedKeyCache = new Map();
+
+export function clearKeyCache() {
+  derivedKeyCache.clear();
+}
+
+function deriveKey(passphrase, saltBuf, iter) {
+  const cacheKey = crypto
+    .createHash("sha256")
+    .update(`${passphrase}:${saltBuf.toString("base64")}:${iter}`, "utf8")
+    .digest("hex");
+
+  const cached = derivedKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const key = crypto.pbkdf2Sync(passphrase, saltBuf, iter, KEY_BYTES, "sha256");
+  if (derivedKeyCache.size >= MAX_KEY_CACHE_ENTRIES) {
+    const oldest = derivedKeyCache.keys().next().value;
+    if (oldest !== undefined) derivedKeyCache.delete(oldest);
+  }
+  derivedKeyCache.set(cacheKey, key);
+  return key;
+}
 
 export function isEncryptedEnvelope(text) {
   return typeof text === "string" && text.startsWith(E2EE_PREFIX);
@@ -42,7 +67,7 @@ export function encryptContent(plaintext, passphrase, opts = {}) {
   const salt = opts.salt ? Buffer.from(opts.salt) : crypto.randomBytes(SALT_BYTES);
   const iv = opts.iv ? Buffer.from(opts.iv) : crypto.randomBytes(IV_BYTES);
 
-  const key = crypto.pbkdf2Sync(passphrase, salt, iter, KEY_BYTES, "sha256");
+  const key = deriveKey(passphrase, salt, iter);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -105,7 +130,7 @@ export function decryptContent(envelopeText, passphrase) {
   const ciphertext = combined.subarray(0, combined.length - AUTH_TAG_BYTES);
   const authTag = combined.subarray(combined.length - AUTH_TAG_BYTES);
 
-  const key = crypto.pbkdf2Sync(passphrase, salt, payload.iter, KEY_BYTES, "sha256");
+  const key = deriveKey(passphrase, salt, payload.iter);
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAuthTag(authTag);
 

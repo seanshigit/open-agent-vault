@@ -4,10 +4,8 @@ import {
   VaultInputError,
   VaultStorageError,
   clampLimit,
-  createMemory,
   normalizeSlug,
   parseTags,
-  upsertTask,
   upsertVaultItem,
   type VaultEnv,
   type VaultItemKind,
@@ -127,7 +125,7 @@ function generateRawToken(): string {
 
 export async function createApiToken(
   env: VaultEnv,
-  input: { name: string; scopes: string[] },
+  input: { name: string; scopes: string[]; actor?: string },
 ): Promise<{ token: { id: string; name: string; scopes: string[]; createdAt: string }; rawToken: string }> {
   const name = input.name?.trim();
   if (!name || name.length > 64) {
@@ -139,12 +137,27 @@ export async function createApiToken(
   const tokenHash = await sha256Hex(rawToken);
   const now = new Date().toISOString();
 
-  await env.VAULT_DB.prepare(
-    `INSERT INTO api_tokens (id, name, token_hash, scopes, created_at, revoked_at, last_used_at)
-     VALUES (?, ?, ?, ?, ?, '', '')`,
-  )
-    .bind(id, name, tokenHash, JSON.stringify(scopes), now)
-    .run();
+  const stmts: D1PreparedStatement[] = [
+    env.VAULT_DB.prepare(
+      `INSERT INTO api_tokens (id, name, token_hash, scopes, created_at, revoked_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, '', '')`,
+    ).bind(id, name, tokenHash, JSON.stringify(scopes), now),
+  ];
+  if (input.actor) {
+    stmts.push(
+      env.VAULT_DB.prepare(
+        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ).bind(
+        crypto.randomUUID(),
+        input.actor,
+        "token.create",
+        `token/${id}`,
+        `name=${name}, scopes=${scopes.join(",")}`,
+        now,
+      ),
+    );
+  }
+  await env.VAULT_DB.batch(stmts);
 
   return {
     token: { id, name, scopes, createdAt: now },
@@ -177,6 +190,8 @@ export async function revokeApiToken(env: VaultEnv, id: string): Promise<boolean
   return (res.meta?.changes ?? 0) > 0;
 }
 
+const LAST_USED_THROTTLE_MS = 60_000;
+
 export async function authenticateScopedToken(
   env: VaultEnv,
   rawToken: string,
@@ -189,10 +204,13 @@ export async function authenticateScopedToken(
     .first<TokenRow>();
   if (!row) return null;
 
-  const now = new Date().toISOString();
-  await env.VAULT_DB.prepare("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
-    .bind(now, row.id)
-    .run();
+  const nowMs = Date.now();
+  const lastMs = row.last_used_at ? Date.parse(row.last_used_at) : 0;
+  if (!lastMs || Number.isNaN(lastMs) || nowMs - lastMs >= LAST_USED_THROTTLE_MS) {
+    await env.VAULT_DB.prepare("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
+      .bind(new Date(nowMs).toISOString(), row.id)
+      .run();
+  }
 
   return {
     actor: `token:${row.name}`,
@@ -302,13 +320,12 @@ export async function revertItemToVersion(
     content,
     sourceDevice: actor,
     force: true,
-  });
-
-  await recordAudit(env, {
-    actor,
-    action: "version.revert",
-    resource: `${kind}/${cleanSlug}`,
-    detail: `revertedFrom=v${version}, newVersion=v${saved.item.version}`,
+    audit: {
+      actor,
+      action: "version.revert",
+      resource: `${kind}/${cleanSlug}`,
+      detail: `revertedFrom=v${version}`,
+    },
   });
 
   return { item: saved.item, revertedFromVersion: version };
@@ -377,8 +394,10 @@ export async function handleWebhookIngress(
 
   assertNoSecrets([title, text].join("\n"), false, "Ingress blocked: secret patterns detected");
 
+  const now = new Date().toISOString();
+  const detail = `source=${sourceAgent}, kind=${kind}`;
   let record: unknown;
-  let resource = "";
+
   if (kind === "context") {
     const ctxSlug = slug || `inbox-${Date.now()}`;
     const res = await upsertContext(env, {
@@ -391,33 +410,59 @@ export async function handleWebhookIngress(
       allowSecrets: false,
     });
     record = "context" in res ? res.context : res;
-    resource = `context/${ctxSlug}`;
+    await recordAudit(env, {
+      actor,
+      action: "webhook.ingress",
+      resource: `context/${ctxSlug}`,
+      detail,
+    });
   } else if (kind === "task") {
-    const task = await upsertTask(env, {
-      title: title || text.slice(0, 120),
-      notes: title ? text : "",
+    const id = crypto.randomUUID();
+    const taskTitle = (title || text.slice(0, 120)).trim();
+    const notes = title ? text : "";
+    await env.VAULT_DB.batch([
+      env.VAULT_DB.prepare(
+        `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
+         VALUES (?, ?, 'open', ?, ?, '[]', ?, ?, ?)`,
+      ).bind(id, taskTitle, notes, project, sourceAgent, now, now),
+      env.VAULT_DB.prepare(
+        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ).bind(crypto.randomUUID(), actor, "webhook.ingress", `task/${id}`, detail, now),
+    ]);
+    record = {
+      id,
+      title: taskTitle,
+      status: "open",
+      notes,
       project,
+      tags: [],
       sourceAgent,
-    });
-    record = task;
-    resource = `task/${task.id}`;
+      updatedAt: now,
+      createdAt: now,
+    };
   } else {
-    const mem = await createMemory(env, {
-      content: text,
+    const id = crypto.randomUUID();
+    const tags = project ? [project] : [];
+    await env.VAULT_DB.batch([
+      env.VAULT_DB.prepare(
+        `INSERT INTO memories (id, category, content, tags, source_agent, importance, updated_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 3, ?, ?)`,
+      ).bind(id, category, text, JSON.stringify(tags), sourceAgent, now, now),
+      env.VAULT_DB.prepare(
+        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ).bind(crypto.randomUUID(), actor, "webhook.ingress", `memory/${id}`, detail, now),
+    ]);
+    record = {
+      id,
       category,
+      content: text,
+      tags,
       sourceAgent,
-      tags: project ? [project] : [],
-    });
-    record = mem;
-    resource = `memory/${mem.id}`;
+      importance: 3,
+      updatedAt: now,
+      createdAt: now,
+    };
   }
-
-  await recordAudit(env, {
-    actor,
-    action: "webhook.ingress",
-    resource,
-    detail: `source=${sourceAgent}, kind=${kind}`,
-  });
 
   return { ok: true, kind, record };
 }

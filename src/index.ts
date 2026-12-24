@@ -275,15 +275,12 @@ export function createApp() {
       sourceDevice: body.sourceDevice,
       expectedSha256: body.expectedSha256,
       force: body.force,
-    });
-    if (!result.unchanged) {
-      await recordAudit(c.env as VaultEnv, {
+      audit: {
         actor: c.get("auth").actor,
         action: "item.upsert",
         resource: `${kind}/${slug}`,
-        detail: `v${result.item.version}`,
-      });
-    }
+      },
+    });
     return c.json(result);
   });
 
@@ -676,12 +673,7 @@ export function createApp() {
     const created = await createApiToken(c.env as VaultEnv, {
       name: body.name ?? "",
       scopes: body.scopes ?? [],
-    });
-    await recordAudit(c.env as VaultEnv, {
       actor: c.get("auth").actor,
-      action: "token.create",
-      resource: `token/${created.token.id}`,
-      detail: `name=${created.token.name}, scopes=${created.token.scopes.join(",")}`,
     });
     return c.json(created, 201);
   });

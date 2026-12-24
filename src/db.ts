@@ -666,7 +666,11 @@ function isUpsertConflict(
 
 export async function upsertVaultItem(
   env: VaultEnv,
-  input: BatchUpsertInput & { sourceDevice?: string; force?: boolean },
+  input: BatchUpsertInput & {
+    sourceDevice?: string;
+    force?: boolean;
+    audit?: { actor: string; action: string; resource: string; detail?: string };
+  },
 ): Promise<{ item: VaultItemMeta; unchanged: boolean }> {
   const item = await prepareUpsert(input);
   const device = input.sourceDevice?.trim() || "web";
@@ -690,18 +694,25 @@ export async function upsertVaultItem(
   const createdAt = existing?.created_at ?? now;
   const versionR2Key = `versions/${item.kind}/${item.cleanSlug}/v${version}`;
 
-  await putR2Blob(env.VAULT_BUCKET, item);
-  await env.VAULT_BUCKET.put(versionR2Key, item.content, {
-    httpMetadata: { contentType: "text/markdown; charset=utf-8" },
-    customMetadata: { kind: item.kind, slug: item.cleanSlug, version: String(version), sha256: item.digest },
-  });
+  await Promise.all([
+    putR2Blob(env.VAULT_BUCKET, item),
+    env.VAULT_BUCKET.put(versionR2Key, item.content, {
+      httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+      customMetadata: {
+        kind: item.kind,
+        slug: item.cleanSlug,
+        version: String(version),
+        sha256: item.digest,
+      },
+    }),
+  ]);
 
-  await buildUpsertStatement(env.VAULT_DB, item, existing, id, version, device, now).run();
-  await env.VAULT_DB.prepare(
-    `INSERT INTO vault_versions (id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
+  const writeStmts: D1PreparedStatement[] = [
+    buildUpsertStatement(env.VAULT_DB, item, existing, id, version, device, now),
+    env.VAULT_DB.prepare(
+      `INSERT INTO vault_versions (id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
       crypto.randomUUID(),
       item.kind,
       item.cleanSlug,
@@ -711,8 +722,25 @@ export async function upsertVaultItem(
       versionR2Key,
       device,
       now,
-    )
-    .run();
+    ),
+  ];
+
+  if (input.audit) {
+    writeStmts.push(
+      env.VAULT_DB.prepare(
+        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ).bind(
+        crypto.randomUUID(),
+        input.audit.actor,
+        input.audit.action,
+        input.audit.resource,
+        (input.audit.detail ?? `v${version}`).slice(0, 500),
+        now,
+      ),
+    );
+  }
+
+  await env.VAULT_DB.batch(writeStmts);
 
   return {
     item: {
