@@ -358,6 +358,16 @@ export async function listVaultItems(
   return (result.results ?? []).map(mapItemRow);
 }
 
+async function readR2Blob(env: VaultEnv, row: VaultItemRow): Promise<VaultItemWithContent> {
+  const obj = await env.VAULT_BUCKET.get(row.r2_key);
+  if (!obj) {
+    throw new VaultStorageError(
+      `Missing blob in R2 for ${row.kind}/${row.slug} (${row.r2_key})`,
+    );
+  }
+  return { ...mapItemRow(row), content: await obj.text() };
+}
+
 export async function batchGetVaultItems(
   env: VaultEnv,
   keys: Array<{ kind: VaultItemKind; slug: string }>,
@@ -385,18 +395,7 @@ export async function batchGetVaultItems(
     else missing.push(normalized[i]!);
   }
 
-  const items = await Promise.all(
-    found.map(async (row) => {
-      const obj = await env.VAULT_BUCKET.get(row.r2_key);
-      if (!obj) {
-        throw new VaultStorageError(
-          `Missing blob in R2 for ${row.kind}/${row.slug} (${row.r2_key})`,
-        );
-      }
-      return { ...mapItemRow(row), content: await obj.text() };
-    }),
-  );
-
+  const items = await Promise.all(found.map((row) => readR2Blob(env, row)));
   return { items, missing };
 }
 
@@ -412,153 +411,7 @@ export async function getVaultItem(
     .bind(kind, cleanSlug)
     .first<VaultItemRow>();
 
-  if (!row) return null;
-  const obj = await env.VAULT_BUCKET.get(row.r2_key);
-  if (!obj) {
-    throw new VaultStorageError(
-      `Missing blob in R2 for ${kind}/${cleanSlug} (${row.r2_key})`,
-    );
-  }
-  const content = await obj.text();
-
-  return {
-    ...mapItemRow(row),
-    content,
-  };
-}
-
-export async function upsertVaultItem(
-  env: VaultEnv,
-  input: {
-    kind: VaultItemKind;
-    slug: string;
-    title?: string;
-    content: string;
-    targetPath?: string;
-    tags?: string[];
-    sourceDevice?: string;
-    expectedSha256?: string;
-    force?: boolean;
-  },
-): Promise<{ item: VaultItemMeta; unchanged: boolean }> {
-  const cleanSlug = normalizeSlug(input.slug);
-  if (!cleanSlug) {
-    throw new VaultInputError("slug is required");
-  }
-
-  const now = new Date().toISOString();
-  const digest = await sha256Hex(input.content);
-  const sizeBytes = new TextEncoder().encode(input.content).byteLength;
-  const r2Key = `${input.kind}/${cleanSlug}`;
-  const preview = input.content.slice(0, 600);
-  const tagsJson = JSON.stringify(input.tags ?? []);
-  const title = input.title?.trim() || cleanSlug;
-  const targetPath = validateTargetPath(input.targetPath);
-  const sourceDevice = input.sourceDevice?.trim() || "web";
-
-  const existing = await env.VAULT_DB.prepare(
-    "SELECT * FROM vault_items WHERE kind = ? AND slug = ?",
-  )
-    .bind(input.kind, cleanSlug)
-    .first<VaultItemRow>();
-
-  if (
-    existing &&
-    !input.force &&
-    input.expectedSha256 !== undefined &&
-    existing.sha256 !== input.expectedSha256 &&
-    existing.sha256 !== digest
-  ) {
-    throw new VaultConflictError(
-      input.kind,
-      cleanSlug,
-      existing.sha256,
-      existing.version,
-    );
-  }
-
-  if (existing && existing.sha256 === digest && existing.target_path === targetPath) {
-    return { item: mapItemRow(existing), unchanged: true };
-  }
-
-  await env.VAULT_BUCKET.put(r2Key, input.content, {
-    httpMetadata: { contentType: "text/markdown; charset=utf-8" },
-    customMetadata: {
-      kind: input.kind,
-      slug: cleanSlug,
-      sha256: digest,
-    },
-  });
-
-  const id = existing?.id ?? crypto.randomUUID();
-  const version = existing ? existing.version + 1 : 1;
-  const createdAt = existing?.created_at ?? now;
-
-  if (existing) {
-    await env.VAULT_DB.prepare(
-      `UPDATE vault_items
-       SET title = ?, target_path = ?, tags = ?, sha256 = ?, size_bytes = ?,
-           r2_key = ?, preview = ?, source_device = ?, version = ?, updated_at = ?
-       WHERE id = ?`,
-    )
-      .bind(
-        title,
-        targetPath,
-        tagsJson,
-        digest,
-        sizeBytes,
-        r2Key,
-        preview,
-        sourceDevice,
-        version,
-        now,
-        id,
-      )
-      .run();
-  } else {
-    await env.VAULT_DB.prepare(
-      `INSERT INTO vault_items (
-        id, kind, slug, title, target_path, tags, sha256, size_bytes,
-        r2_key, preview, source_device, version, updated_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-    )
-      .bind(
-        id,
-        input.kind,
-        cleanSlug,
-        title,
-        targetPath,
-        tagsJson,
-        digest,
-        sizeBytes,
-        r2Key,
-        preview,
-        sourceDevice,
-        now,
-        createdAt,
-      )
-      .run();
-  }
-
-  return {
-    item: {
-      id,
-      kind: input.kind,
-      slug: cleanSlug,
-      title,
-      targetPath,
-      tags: input.tags ?? [],
-      sha256: digest,
-      sizeBytes,
-      r2Key,
-      preview,
-      sourceDevice,
-      version,
-      updatedAt: now,
-      createdAt,
-    },
-    unchanged: false,
-  };
+  return row ? readR2Blob(env, row) : null;
 }
 
 export interface BatchUpsertInput {
@@ -569,6 +422,169 @@ export interface BatchUpsertInput {
   targetPath?: string;
   tags?: string[];
   expectedSha256?: string;
+}
+
+interface PreparedUpsert {
+  kind: VaultItemKind;
+  cleanSlug: string;
+  title: string;
+  content: string;
+  targetPath: string;
+  tags: string[];
+  tagsJson: string;
+  digest: string;
+  sizeBytes: number;
+  r2Key: string;
+  preview: string;
+  expectedSha256?: string;
+}
+
+const textEncoder = new TextEncoder();
+
+async function prepareUpsert(entry: BatchUpsertInput): Promise<PreparedUpsert> {
+  const cleanSlug = normalizeSlug(entry.slug);
+  if (!cleanSlug) throw new VaultInputError("slug is required");
+  const targetPath = validateTargetPath(entry.targetPath);
+  const digest = await sha256Hex(entry.content);
+  const tags = entry.tags ?? [];
+  return {
+    kind: entry.kind,
+    cleanSlug,
+    title: entry.title?.trim() || cleanSlug,
+    content: entry.content,
+    targetPath,
+    tags,
+    tagsJson: JSON.stringify(tags),
+    digest,
+    sizeBytes: textEncoder.encode(entry.content).byteLength,
+    r2Key: `${entry.kind}/${cleanSlug}`,
+    preview: entry.content.slice(0, 600),
+    expectedSha256: entry.expectedSha256,
+  };
+}
+
+function putR2Blob(bucket: R2Bucket, item: PreparedUpsert): Promise<R2Object | null> {
+  return bucket.put(item.r2Key, item.content, {
+    httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+    customMetadata: { kind: item.kind, slug: item.cleanSlug, sha256: item.digest },
+  });
+}
+
+function buildUpsertStatement(
+  db: D1Database,
+  item: PreparedUpsert,
+  existing: VaultItemRow | null | undefined,
+  id: string,
+  version: number,
+  device: string,
+  now: string,
+): D1PreparedStatement {
+  if (existing) {
+    return db
+      .prepare(
+        `UPDATE vault_items
+         SET title = ?, target_path = ?, tags = ?, sha256 = ?, size_bytes = ?,
+             r2_key = ?, preview = ?, source_device = ?, version = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        item.title,
+        item.targetPath,
+        item.tagsJson,
+        item.digest,
+        item.sizeBytes,
+        item.r2Key,
+        item.preview,
+        device,
+        version,
+        now,
+        id,
+      );
+  }
+  return db
+    .prepare(
+      `INSERT INTO vault_items (
+        id, kind, slug, title, target_path, tags, sha256, size_bytes,
+        r2_key, preview, source_device, version, updated_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+    )
+    .bind(
+      id,
+      item.kind,
+      item.cleanSlug,
+      item.title,
+      item.targetPath,
+      item.tagsJson,
+      item.digest,
+      item.sizeBytes,
+      item.r2Key,
+      item.preview,
+      device,
+      now,
+      now,
+    );
+}
+
+function isUpsertConflict(
+  existing: VaultItemRow,
+  item: PreparedUpsert,
+  force?: boolean,
+): boolean {
+  return (
+    !force &&
+    item.expectedSha256 !== undefined &&
+    existing.sha256 !== item.expectedSha256 &&
+    existing.sha256 !== item.digest
+  );
+}
+
+export async function upsertVaultItem(
+  env: VaultEnv,
+  input: BatchUpsertInput & { sourceDevice?: string; force?: boolean },
+): Promise<{ item: VaultItemMeta; unchanged: boolean }> {
+  const item = await prepareUpsert(input);
+  const device = input.sourceDevice?.trim() || "web";
+  const now = new Date().toISOString();
+
+  const existing = await env.VAULT_DB.prepare(
+    "SELECT * FROM vault_items WHERE kind = ? AND slug = ?",
+  )
+    .bind(item.kind, item.cleanSlug)
+    .first<VaultItemRow>();
+
+  if (existing && isUpsertConflict(existing, item, input.force)) {
+    throw new VaultConflictError(item.kind, item.cleanSlug, existing.sha256, existing.version);
+  }
+  if (existing && existing.sha256 === item.digest && existing.target_path === item.targetPath) {
+    return { item: mapItemRow(existing), unchanged: true };
+  }
+
+  await putR2Blob(env.VAULT_BUCKET, item);
+
+  const id = existing?.id ?? crypto.randomUUID();
+  const version = existing ? existing.version + 1 : 1;
+  const createdAt = existing?.created_at ?? now;
+  await buildUpsertStatement(env.VAULT_DB, item, existing, id, version, device, now).run();
+
+  return {
+    item: {
+      id,
+      kind: item.kind,
+      slug: item.cleanSlug,
+      title: item.title,
+      targetPath: item.targetPath,
+      tags: item.tags,
+      sha256: item.digest,
+      sizeBytes: item.sizeBytes,
+      r2Key: item.r2Key,
+      preview: item.preview,
+      sourceDevice: device,
+      version,
+      updatedAt: now,
+      createdAt,
+    },
+    unchanged: false,
+  };
 }
 
 export async function batchUpsertVaultItems(
@@ -585,7 +601,6 @@ export async function batchUpsertVaultItems(
   }>;
 }> {
   const now = new Date().toISOString();
-  const encoder = new TextEncoder();
   const results: Array<{ slug: string; kind: VaultItemKind; version: number; unchanged: boolean }> = [];
   const conflicts: Array<{
     slug: string;
@@ -594,28 +609,7 @@ export async function batchUpsertVaultItems(
     currentVersion: number;
   }> = [];
 
-  const prepared = await Promise.all(
-    entries.map(async (entry) => {
-      const cleanSlug = normalizeSlug(entry.slug);
-      if (!cleanSlug) throw new VaultInputError("slug is required");
-      const targetPath = validateTargetPath(entry.targetPath);
-      const digest = await sha256Hex(entry.content);
-      return {
-        kind: entry.kind,
-        cleanSlug,
-        title: entry.title?.trim() || cleanSlug,
-        content: entry.content,
-        targetPath,
-        tagsJson: JSON.stringify(entry.tags ?? []),
-        digest,
-        sizeBytes: encoder.encode(entry.content).byteLength,
-        r2Key: `${entry.kind}/${cleanSlug}`,
-        preview: entry.content.slice(0, 600),
-        expectedSha256: entry.expectedSha256,
-      };
-    }),
-  );
-
+  const prepared = await Promise.all(entries.map(prepareUpsert));
   const existingByIndex =
     prepared.length > 0
       ? await env.VAULT_DB.batch<VaultItemRow>(
@@ -629,7 +623,7 @@ export async function batchUpsertVaultItems(
       : [];
 
   const toWrite: Array<{
-    item: (typeof prepared)[number];
+    item: PreparedUpsert;
     existing: VaultItemRow | undefined;
     id: string;
     version: number;
@@ -639,13 +633,7 @@ export async function batchUpsertVaultItems(
     const p = prepared[i]!;
     const existing = existingByIndex[i]?.results?.[0];
 
-    if (
-      existing &&
-      !opts.force &&
-      p.expectedSha256 !== undefined &&
-      existing.sha256 !== p.expectedSha256 &&
-      existing.sha256 !== p.digest
-    ) {
+    if (existing && isUpsertConflict(existing, p, opts.force)) {
       conflicts.push({
         slug: p.cleanSlug,
         kind: p.kind,
@@ -654,89 +642,25 @@ export async function batchUpsertVaultItems(
       });
       continue;
     }
-
     if (existing && existing.sha256 === p.digest && existing.target_path === p.targetPath) {
-      results.push({
-        slug: existing.slug,
-        kind: existing.kind,
-        version: existing.version,
-        unchanged: true,
-      });
+      results.push({ slug: existing.slug, kind: existing.kind, version: existing.version, unchanged: true });
       continue;
     }
 
     const id = existing?.id ?? crypto.randomUUID();
     const version = existing ? existing.version + 1 : 1;
     toWrite.push({ item: p, existing, id, version });
-    results.push({
-      slug: p.cleanSlug,
-      kind: p.kind,
-      version,
-      unchanged: false,
-    });
+    results.push({ slug: p.cleanSlug, kind: p.kind, version, unchanged: false });
   }
 
   if (toWrite.length > 0) {
-    await Promise.all(
-      toWrite.map(({ item }) =>
-        env.VAULT_BUCKET.put(item.r2Key, item.content, {
-          httpMetadata: { contentType: "text/markdown; charset=utf-8" },
-          customMetadata: {
-            kind: item.kind,
-            slug: item.cleanSlug,
-            sha256: item.digest,
-          },
-        }),
-      ),
-    );
+    await Promise.all(toWrite.map(({ item }) => putR2Blob(env.VAULT_BUCKET, item)));
   }
 
-  const updatedCount = toWrite.length;
-  const unchangedCount = results.length - updatedCount;
-  const syncSummary = `updated=${updatedCount}, unchanged=${unchangedCount}, blocked=${opts.blockedCount ?? 0}, conflicts=${conflicts.length}`;
-
-  const writeStmts: D1PreparedStatement[] = toWrite.map(({ item, existing, id, version }) =>
-    existing
-      ? env.VAULT_DB.prepare(
-          `UPDATE vault_items
-           SET title = ?, target_path = ?, tags = ?, sha256 = ?, size_bytes = ?,
-               r2_key = ?, preview = ?, source_device = ?, version = ?, updated_at = ?
-           WHERE id = ?`,
-        ).bind(
-          item.title,
-          item.targetPath,
-          item.tagsJson,
-          item.digest,
-          item.sizeBytes,
-          item.r2Key,
-          item.preview,
-          opts.device,
-          version,
-          now,
-          id,
-        )
-      : env.VAULT_DB.prepare(
-          `INSERT INTO vault_items (
-            id, kind, slug, title, target_path, tags, sha256, size_bytes,
-            r2_key, preview, source_device, version, updated_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-        ).bind(
-          id,
-          item.kind,
-          item.cleanSlug,
-          item.title,
-          item.targetPath,
-          item.tagsJson,
-          item.digest,
-          item.sizeBytes,
-          item.r2Key,
-          item.preview,
-          opts.device,
-          now,
-          now,
-        ),
+  const syncSummary = `updated=${toWrite.length}, unchanged=${results.length - toWrite.length}, blocked=${opts.blockedCount ?? 0}, conflicts=${conflicts.length}`;
+  const writeStmts = toWrite.map(({ item, existing, id, version }) =>
+    buildUpsertStatement(env.VAULT_DB, item, existing, id, version, opts.device, now),
   );
-
   writeStmts.push(
     env.VAULT_DB.prepare(
       "INSERT INTO sync_events (id, device, action, summary, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -744,7 +668,6 @@ export async function batchUpsertVaultItems(
   );
 
   await env.VAULT_DB.batch(writeStmts);
-
   return { results, conflicts };
 }
 
@@ -933,19 +856,6 @@ export async function upsertTask(
 export async function deleteTask(env: VaultEnv, id: string): Promise<boolean> {
   const res = await env.VAULT_DB.prepare("DELETE FROM tasks WHERE id = ?").bind(id).run();
   return (res.meta?.changes ?? 0) > 0;
-}
-
-export async function recordSyncEvent(
-  env: VaultEnv,
-  device: string,
-  action: string,
-  summary: string,
-): Promise<void> {
-  await env.VAULT_DB.prepare(
-    "INSERT INTO sync_events (id, device, action, summary, created_at) VALUES (?, ?, ?, ?, ?)",
-  )
-    .bind(crypto.randomUUID(), device, action, summary, new Date().toISOString())
-    .run();
 }
 
 export async function getVaultSummary(env: VaultEnv): Promise<{

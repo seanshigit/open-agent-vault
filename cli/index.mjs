@@ -226,6 +226,12 @@ async function cmdInit(flags) {
 const PUSH_CHUNK_SIZE = 20;
 const PULL_CHUNK_SIZE = 25;
 
+function chunkArray(items, size) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
+  return chunks;
+}
+
 async function cmdStatus() {
   const cfg = loadConfig();
   const local = discoverLocalAssets(cfg);
@@ -282,24 +288,27 @@ async function cmdPush(flags) {
   const allBlocked = [];
   const allConflicts = [];
 
-  for (let i = 0; i < batch.length; i += PUSH_CHUNK_SIZE) {
-    const chunk = batch.slice(i, i + PUSH_CHUNK_SIZE);
-    const res = await apiRequest(cfg, "/api/sync/push", {
-      method: "POST",
-      body: JSON.stringify({
-        device: cfg.device || os.hostname(),
-        allowSecrets: Boolean(flags["allow-secrets"]),
-        force: Boolean(flags.force),
-        items: chunk.map(({ kind, slug, title, content, targetPath }) => ({
-          kind,
-          slug,
-          title,
-          content,
-          targetPath,
-          expectedSha256: flags.force ? undefined : (state[`${kind}:${slug}`] ?? ""),
-        })),
+  const chunkResponses = await Promise.all(
+    chunkArray(batch, PUSH_CHUNK_SIZE).map((chunk) =>
+      apiRequest(cfg, "/api/sync/push", {
+        method: "POST",
+        body: JSON.stringify({
+          device: cfg.device || os.hostname(),
+          allowSecrets: Boolean(flags["allow-secrets"]),
+          force: Boolean(flags.force),
+          items: chunk.map(({ kind, slug, title, content, targetPath }) => ({
+            kind,
+            slug,
+            title,
+            content,
+            targetPath,
+            expectedSha256: flags.force ? undefined : (state[`${kind}:${slug}`] ?? ""),
+          })),
+        }),
       }),
-    });
+    ),
+  );
+  for (const res of chunkResponses) {
     if (res.results?.length) allResults.push(...res.results);
     if (res.blocked?.length) allBlocked.push(...res.blocked);
     if (res.conflicts?.length) allConflicts.push(...res.conflicts);
@@ -377,34 +386,37 @@ async function cmdPull(flags) {
     toFetch.push({ meta, abs, key, exists });
   }
 
-  for (let i = 0; i < toFetch.length; i += PULL_CHUNK_SIZE) {
-    const chunk = toFetch.slice(i, i + PULL_CHUNK_SIZE);
-    const { items: fetched } = await apiRequest(cfg, "/api/sync/pull", {
-      method: "POST",
-      body: JSON.stringify({
-        items: chunk.map(({ meta }) => ({ kind: meta.kind, slug: meta.slug })),
+  const pullResponses = await Promise.all(
+    chunkArray(toFetch, PULL_CHUNK_SIZE).map((chunk) =>
+      apiRequest(cfg, "/api/sync/pull", {
+        method: "POST",
+        body: JSON.stringify({
+          items: chunk.map(({ meta }) => ({ kind: meta.kind, slug: meta.slug })),
+        }),
       }),
-    });
-    const fetchedMap = new Map(fetched.map((it) => [`${it.kind}:${it.slug}`, it]));
+    ),
+  );
+  const fetchedMap = new Map(
+    pullResponses.flatMap((res) => res.items || []).map((it) => [`${it.kind}:${it.slug}`, it]),
+  );
 
-    for (const entry of chunk) {
-      const item = fetchedMap.get(entry.key);
-      if (!item) {
-        skipped += 1;
-        continue;
-      }
-      if (entry.exists) {
-        if (!flags["no-backup"]) {
-          fs.copyFileSync(entry.abs, `${entry.abs}.bak`);
-        }
-      } else {
-        fs.mkdirSync(path.dirname(entry.abs), { recursive: true });
-      }
-      fs.writeFileSync(entry.abs, item.content, "utf8");
-      state[entry.key] = entry.meta.sha256;
-      written += 1;
-      console.log(`  [pulled] ${entry.meta.kind}/${entry.meta.slug} -> ${entry.meta.targetPath}`);
+  for (const entry of toFetch) {
+    const item = fetchedMap.get(entry.key);
+    if (!item) {
+      skipped += 1;
+      continue;
     }
+    if (entry.exists) {
+      if (!flags["no-backup"]) {
+        fs.copyFileSync(entry.abs, `${entry.abs}.bak`);
+      }
+    } else {
+      fs.mkdirSync(path.dirname(entry.abs), { recursive: true });
+    }
+    fs.writeFileSync(entry.abs, item.content, "utf8");
+    state[entry.key] = entry.meta.sha256;
+    written += 1;
+    console.log(`  [pulled] ${entry.meta.kind}/${entry.meta.slug} -> ${entry.meta.targetPath}`);
   }
 
   saveSyncState(state);
