@@ -260,6 +260,13 @@ node ./cli/index.mjs drive push --all
 node ./cli/index.mjs drive pull icloud
 ```
 
+### 1.6 v2 平台级能力（后台静默同步 · 规则编译 · E2EE · 版本回滚 · 细粒度 Token · 移动端 Webhook）
+
+- **自动静默同步 & 全文检索（D1 FTS5 BM25）**：`oav watch [--debounce 3000]` 监听本地规则与 Skills 变更并防抖合并推送；`oav daemon install|uninstall|status` 一键生成 macOS LaunchAgent；D1 `0004_v2_platform.sql` 内置 `vault_items_fts` / `memories_fts` / `contexts_fts` BM25 排序（不支持 FTS5 的环境自动回退 `LIKE` 相关性排序）。
+- **多工具规则编译 & 会话捕获**：`oav rules compile|sync [masterPath]` 支持在单一 `master/AGENTS.md` 中用 `<!-- target: codex|antigravity|claude|cursor -->...<!-- /target -->` 编译分发（Cursor 自动生成 `.mdc` YAML frontmatter）；`oav capture [--file <path>] [--slug <slug>]` 只读解析本地会话记录并自动脱敏密钥后写入 `contexts`。
+- **客户端 E2EE · 版本历史回滚 · 审计日志**：`oav push --e2ee` / `oav pull --e2ee` 使用 AES-256-GCM + PBKDF2-SHA256（`oav-e2ee-v1:` 封装，与 Web 控制台内置 Web Crypto `Decrypt E2EE` 完全互通）；每次资产写入自动快照到 `vault_versions` + R2，支持 `oav history <kind> <slug>` 与 `oav revert <kind> <slug> <version>` 一键回滚；`oav audit` / `GET /api/audit` 记录所有写操作与 Webhook 行为。
+- **细粒度 Scoped API Tokens & 移动端/IM Webhook**：`oav token create --name <name> --scopes read,write,project:<slug>,webhook,admin`（数据库仅存 SHA-256 哈希，越权返回 `403`）；`POST /api/ingress/webhook` 原生支持 **iOS 快捷指令**、**Telegram Bot** 与 **飞书/Lark**（含 `url_verification` 挑战校验与 `422` 密钥拦截）；`package.json` 已就绪支持 `npx open-agent-vault`。
+
 > **项目云盘与直接调用说明**：`oav project push` 会自动过滤 `.git`、`node_modules`、`dist`、`build`、`.wrangler`、`.env*`、lockfile、二进制文件（含空字节）与超过 256 KB 的大文件，并对剩余源码执行 `scanForSecrets()` 密钥拦截；服务端将正文存入 R2（`projects/<slug>/<relPath>`），同时在 D1 建立函数/类/标题符号索引。需要复用时，可通过 CLI（`oav project search` / `get` / `pull`）、Web 控制台的 **Projects** 标签页，或直接让 AI Agent 通过 MCP 工具检索并读取完整源码。`oav project pull` 强制校验规范路径与符号链接（含悬空软链），杜绝越权写盘。
 
 ### 2. 接入 AI Agent（MCP Server）
@@ -309,14 +316,19 @@ open-agent-vault/
 │   ├── architecture.jpg        # 系统架构信息图
 │   └── security-performance.jpg# 安全加固与 v3 性能 Bento 图
 ├── cli/
-│   ├── index.mjs               # 零依赖本地同步 CLI (oav)
-│   └── drives.mjs              # 多网盘桥接引擎（local / WebDAV / rclone / aliyunpan / BaiduPCS-Go）
+│   ├── index.mjs               # 精简 CLI 入口与核心 push/pull（零依赖，Node 18+）
+│   ├── commands.mjs            # 全量子命令路由（project / context / drive / watch / rules / token / audit）
+│   ├── drives.mjs              # 多网盘桥接引擎（local / WebDAV / rclone / aliyunpan / BaiduPCS-Go）
+│   ├── e2ee.mjs                # 客户端 AES-256-GCM + PBKDF2-SHA256 零知识加密模块
+│   ├── adapters.mjs            # 多 Agent 规则编译器（含 Cursor .mdc）与会话捕获脱敏器
+│   └── watch.mjs               # 防抖文件监听与 macOS LaunchAgent 守护进程生成器
 ├── migrations/
 │   ├── 0001_init.sql           # D1 基础表结构（vault_items / memories / tasks / sync_events）
 │   ├── 0002_projects.sql       # D1 项目云盘与代码索引表（projects / project_files）
-│   └── 0003_contexts.sql       # D1 通用 AI 上下文与可吊销只读分享哈希表（contexts）
-├── src/                        # Hono Worker 源码（index / db / projects / contexts / export / mcp / redaction / auth / ui）
-├── test/                       # Vitest 单元测试（worker.test.ts + drives.test.ts）
+│   ├── 0003_contexts.sql       # D1 通用 AI 上下文与可吊销只读分享哈希表（contexts）
+│   └── 0004_v2_platform.sql    # D1 版本快照 / 审计日志 / Scoped Token / FTS5 BM25 索引
+├── src/                        # Hono Worker 源码（index / db / projects / contexts / export / platform / mcp / redaction / auth / ui）
+├── test/                       # Vitest 单元测试（worker / platform / drives / cli-extras）
 └── wrangler.jsonc              # Cloudflare Workers / D1 / R2 自动配额配置
 ```
 

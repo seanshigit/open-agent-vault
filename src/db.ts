@@ -596,6 +596,66 @@ function putR2Blob(bucket: R2Bucket, item: PreparedUpsert): Promise<R2Object | n
   });
 }
 
+function putVersionBlob(
+  bucket: R2Bucket,
+  item: PreparedUpsert,
+  version: number,
+): Promise<R2Object | null> {
+  return bucket.put(`versions/${item.kind}/${item.cleanSlug}/v${version}`, item.content, {
+    httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+    customMetadata: {
+      kind: item.kind,
+      slug: item.cleanSlug,
+      version: String(version),
+      sha256: item.digest,
+    },
+  });
+}
+
+function buildVersionStatement(
+  db: D1Database,
+  item: PreparedUpsert,
+  version: number,
+  device: string,
+  now: string,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO vault_versions (id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      crypto.randomUUID(),
+      item.kind,
+      item.cleanSlug,
+      version,
+      item.digest,
+      item.sizeBytes,
+      `versions/${item.kind}/${item.cleanSlug}/v${version}`,
+      device,
+      now,
+    );
+}
+
+export function buildAuditStatement(
+  db: D1Database,
+  input: { actor: string; action: string; resource: string; detail?: string },
+  now = new Date().toISOString(),
+): D1PreparedStatement {
+  return db
+    .prepare(
+      "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(
+      crypto.randomUUID(),
+      input.actor,
+      input.action,
+      input.resource,
+      (input.detail ?? "").slice(0, 500),
+      now,
+    );
+}
+
 function buildUpsertStatement(
   db: D1Database,
   item: PreparedUpsert,
@@ -692,49 +752,22 @@ export async function upsertVaultItem(
   const id = existing?.id ?? crypto.randomUUID();
   const version = existing ? existing.version + 1 : 1;
   const createdAt = existing?.created_at ?? now;
-  const versionR2Key = `versions/${item.kind}/${item.cleanSlug}/v${version}`;
 
   await Promise.all([
     putR2Blob(env.VAULT_BUCKET, item),
-    env.VAULT_BUCKET.put(versionR2Key, item.content, {
-      httpMetadata: { contentType: "text/markdown; charset=utf-8" },
-      customMetadata: {
-        kind: item.kind,
-        slug: item.cleanSlug,
-        version: String(version),
-        sha256: item.digest,
-      },
-    }),
+    putVersionBlob(env.VAULT_BUCKET, item, version),
   ]);
 
   const writeStmts: D1PreparedStatement[] = [
     buildUpsertStatement(env.VAULT_DB, item, existing, id, version, device, now),
-    env.VAULT_DB.prepare(
-      `INSERT INTO vault_versions (id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      crypto.randomUUID(),
-      item.kind,
-      item.cleanSlug,
-      version,
-      item.digest,
-      item.sizeBytes,
-      versionR2Key,
-      device,
-      now,
-    ),
+    buildVersionStatement(env.VAULT_DB, item, version, device, now),
   ];
 
   if (input.audit) {
     writeStmts.push(
-      env.VAULT_DB.prepare(
-        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      ).bind(
-        crypto.randomUUID(),
-        input.audit.actor,
-        input.audit.action,
-        input.audit.resource,
-        (input.audit.detail ?? `v${version}`).slice(0, 500),
+      buildAuditStatement(
+        env.VAULT_DB,
+        { ...input.audit, detail: input.audit.detail ?? `v${version}` },
         now,
       ),
     );
@@ -833,10 +866,7 @@ export async function batchUpsertVaultItems(
     await Promise.all(
       toWrite.flatMap(({ item, version }) => [
         putR2Blob(env.VAULT_BUCKET, item),
-        env.VAULT_BUCKET.put(`versions/${item.kind}/${item.cleanSlug}/v${version}`, item.content, {
-          httpMetadata: { contentType: "text/markdown; charset=utf-8" },
-          customMetadata: { kind: item.kind, slug: item.cleanSlug, version: String(version), sha256: item.digest },
-        }),
+        putVersionBlob(env.VAULT_BUCKET, item, version),
       ]),
     );
   }
@@ -844,20 +874,7 @@ export async function batchUpsertVaultItems(
   const syncSummary = `updated=${toWrite.length}, unchanged=${results.length - toWrite.length}, blocked=${opts.blockedCount ?? 0}, conflicts=${conflicts.length}`;
   const writeStmts = toWrite.flatMap(({ item, existing, id, version }) => [
     buildUpsertStatement(env.VAULT_DB, item, existing, id, version, opts.device, now),
-    env.VAULT_DB.prepare(
-      `INSERT INTO vault_versions (id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      crypto.randomUUID(),
-      item.kind,
-      item.cleanSlug,
-      version,
-      item.digest,
-      item.sizeBytes,
-      `versions/${item.kind}/${item.cleanSlug}/v${version}`,
-      opts.device,
-      now,
-    ),
+    buildVersionStatement(env.VAULT_DB, item, version, opts.device, now),
   ]);
   writeStmts.push(
     env.VAULT_DB.prepare(

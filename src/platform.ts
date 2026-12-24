@@ -3,6 +3,7 @@ import { upsertContext } from "./contexts";
 import {
   VaultInputError,
   VaultStorageError,
+  buildAuditStatement,
   clampLimit,
   normalizeSlug,
   parseTags,
@@ -145,14 +146,14 @@ export async function createApiToken(
   ];
   if (input.actor) {
     stmts.push(
-      env.VAULT_DB.prepare(
-        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      ).bind(
-        crypto.randomUUID(),
-        input.actor,
-        "token.create",
-        `token/${id}`,
-        `name=${name}, scopes=${scopes.join(",")}`,
+      buildAuditStatement(
+        env.VAULT_DB,
+        {
+          actor: input.actor,
+          action: "token.create",
+          resource: `token/${id}`,
+          detail: `name=${name}, scopes=${scopes.join(",")}`,
+        },
         now,
       ),
     );
@@ -222,18 +223,7 @@ export async function recordAudit(
   env: VaultEnv,
   input: { actor: string; action: string; resource: string; detail?: string },
 ): Promise<void> {
-  await env.VAULT_DB.prepare(
-    "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-  )
-    .bind(
-      crypto.randomUUID(),
-      input.actor,
-      input.action,
-      input.resource,
-      (input.detail ?? "").slice(0, 500),
-      new Date().toISOString(),
-    )
-    .run();
+  await buildAuditStatement(env.VAULT_DB, input).run();
 }
 
 export async function listAuditLogs(
@@ -425,9 +415,11 @@ export async function handleWebhookIngress(
         `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
          VALUES (?, ?, 'open', ?, ?, '[]', ?, ?, ?)`,
       ).bind(id, taskTitle, notes, project, sourceAgent, now, now),
-      env.VAULT_DB.prepare(
-        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      ).bind(crypto.randomUUID(), actor, "webhook.ingress", `task/${id}`, detail, now),
+      buildAuditStatement(
+        env.VAULT_DB,
+        { actor, action: "webhook.ingress", resource: `task/${id}`, detail },
+        now,
+      ),
     ]);
     record = {
       id,
@@ -448,9 +440,11 @@ export async function handleWebhookIngress(
         `INSERT INTO memories (id, category, content, tags, source_agent, importance, updated_at, created_at)
          VALUES (?, ?, ?, ?, ?, 3, ?, ?)`,
       ).bind(id, category, text, JSON.stringify(tags), sourceAgent, now, now),
-      env.VAULT_DB.prepare(
-        "INSERT INTO audit_logs (id, actor, action, resource, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      ).bind(crypto.randomUUID(), actor, "webhook.ingress", `memory/${id}`, detail, now),
+      buildAuditStatement(
+        env.VAULT_DB,
+        { actor, action: "webhook.ingress", resource: `memory/${id}`, detail },
+        now,
+      ),
     ]);
     record = {
       id,
