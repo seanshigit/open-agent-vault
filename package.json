@@ -5,7 +5,16 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "oav": "./cli/index.mjs"
+    "oav": "./cli/index.mjs",
+    "open-agent-vault": "./cli/index.mjs"
+  },
+  "files": [
+    "cli/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
   },
   "scripts": {
     "dev": "wrangler dev",

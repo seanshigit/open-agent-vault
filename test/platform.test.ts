@@ -1,0 +1,358 @@
+import { describe, expect, it } from "vitest";
+import { createApp } from "../src/index";
+
+function createPlatformMockEnv(apiKey = "master-secret-key") {
+  const r2Store = new Map<string, string>();
+  const tables = {
+    vault_items: new Map<string, Record<string, unknown>>(),
+    vault_versions: [] as Array<Record<string, unknown>>,
+    memories: new Map<string, Record<string, unknown>>(),
+    tasks: new Map<string, Record<string, unknown>>(),
+    contexts: new Map<string, Record<string, unknown>>(),
+    projects: new Map<string, Record<string, unknown>>(),
+    project_files: new Map<string, Record<string, unknown>>(),
+    audit_logs: [] as Array<Record<string, unknown>>,
+    api_tokens: new Map<string, Record<string, unknown>>(),
+    sync_events: [] as Array<Record<string, unknown>>,
+  };
+
+  const VAULT_BUCKET = {
+    async put(key: string, value: string) {
+      r2Store.set(key, String(value));
+      return null;
+    },
+    async get(key: string) {
+      const val = r2Store.get(key);
+      return val === undefined ? null : { text: async () => val };
+    },
+    async delete(key: string) {
+      r2Store.delete(key);
+    },
+  } as unknown as R2Bucket;
+
+  const VAULT_DB = {
+    async batch(stmts: Array<{ _exec: () => Promise<{ results?: unknown[]; meta?: { changes: number } }> }>) {
+      const out = [];
+      for (const s of stmts) {
+        const res = await s._exec();
+        out.push({ success: true, results: res.results ?? [], meta: res.meta ?? { changes: 0 } });
+      }
+      return out;
+    },
+    prepare(sql: string) {
+      let args: unknown[] = [];
+      const stmt = {
+        bind(...values: unknown[]) {
+          args = values;
+          return stmt;
+        },
+        async _exec() {
+          const n = sql.replace(/\s+/g, " ").trim();
+          if (/^CREATE\s+(TABLE|INDEX)/i.test(n)) return { results: [], meta: { changes: 0 } };
+          if (n.startsWith("SELECT")) return stmt.all();
+          return stmt.run();
+        },
+        async first<T>() {
+          const n = sql.replace(/\s+/g, " ").trim();
+          if (n.includes("MATCH ?")) throw new Error("FTS5 not supported in mock");
+          if (n.startsWith("SELECT * FROM vault_items WHERE kind = ? AND slug = ?")) {
+            return (tables.vault_items.get(`${args[0]}:${args[1]}`) ?? null) as T | null;
+          }
+          if (n.startsWith("SELECT * FROM vault_versions WHERE kind = ? AND slug = ? AND version = ?")) {
+            return (tables.vault_versions.find(
+              (v) => v.kind === args[0] && v.slug === args[1] && Number(v.version) === Number(args[2]),
+            ) ?? null) as T | null;
+          }
+          if (n.startsWith("SELECT * FROM api_tokens WHERE token_hash = ? AND revoked_at = ''")) {
+            for (const row of tables.api_tokens.values()) {
+              if (row.token_hash === args[0] && !row.revoked_at) return row as T;
+            }
+            return null;
+          }
+          if (n.startsWith("SELECT * FROM contexts WHERE slug = ?")) {
+            return (tables.contexts.get(String(args[0])) ?? null) as T | null;
+          }
+          return null;
+        },
+        async all<T>() {
+          const n = sql.replace(/\s+/g, " ").trim();
+          if (n.includes("MATCH ?")) throw new Error("FTS5 not supported in mock");
+          if (n.startsWith("SELECT * FROM vault_versions WHERE kind = ? AND slug = ?")) {
+            return {
+              results: tables.vault_versions
+                .filter((v) => v.kind === args[0] && v.slug === args[1])
+                .sort((a, b) => Number(b.version) - Number(a.version)) as T[],
+            };
+          }
+          if (n.startsWith("SELECT * FROM audit_logs")) {
+            let rows = [...tables.audit_logs].reverse();
+            let idx = 0;
+            if (n.includes("action = ?")) {
+              const act = String(args[idx++]);
+              rows = rows.filter((r) => r.action === act);
+            }
+            if (n.includes("actor = ?")) {
+              const actor = String(args[idx++]);
+              rows = rows.filter((r) => r.actor === actor);
+            }
+            return { results: rows as T[] };
+          }
+          if (n.startsWith("SELECT id, name, scopes, created_at, revoked_at, last_used_at FROM api_tokens")) {
+            return { results: Array.from(tables.api_tokens.values()) as T[] };
+          }
+          if (n.startsWith("SELECT") && n.includes("FROM vault_items")) {
+            let rows = Array.from(tables.vault_items.values());
+            if (n.includes("LIKE ?")) {
+              const needle = String(args[0]).replace(/%/g, "").toLowerCase();
+              rows = rows.filter(
+                (r) =>
+                  String(r.slug).toLowerCase().includes(needle) ||
+                  String(r.title).toLowerCase().includes(needle) ||
+                  String(r.preview).toLowerCase().includes(needle),
+              );
+            }
+            return { results: rows as T[] };
+          }
+          if (n.startsWith("SELECT") && n.includes("FROM projects WHERE slug = ?")) {
+            const row = tables.projects.get(String(args[0]));
+            return { results: (row ? [row] : []) as T[] };
+          }
+          if (n.startsWith("SELECT") && n.includes("FROM project_files")) {
+            return { results: [] as T[] };
+          }
+          return { results: [] as T[] };
+        },
+        async run() {
+          const n = sql.replace(/\s+/g, " ").trim();
+          if (n.startsWith("INSERT INTO vault_items")) {
+            const [id, kind, slug, title, target_path, tags, sha256, size_bytes, r2_key, preview, source_device, updated_at, created_at] = args;
+            tables.vault_items.set(`${kind}:${slug}`, {
+              id, kind, slug, title, target_path, tags, sha256, size_bytes, r2_key, preview, source_device, version: 1, updated_at, created_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("UPDATE vault_items")) {
+            const [title, target_path, tags, sha256, size_bytes, r2_key, preview, source_device, version, updated_at, id] = args;
+            for (const [k, row] of tables.vault_items.entries()) {
+              if (row.id === id) {
+                tables.vault_items.set(k, { ...row, title, target_path, tags, sha256, size_bytes, r2_key, preview, source_device, version, updated_at });
+                return { meta: { changes: 1 } };
+              }
+            }
+          }
+          if (n.startsWith("INSERT INTO vault_versions")) {
+            const [id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at] = args;
+            tables.vault_versions.push({ id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("INSERT INTO audit_logs")) {
+            const [id, actor, action, resource, detail, created_at] = args;
+            tables.audit_logs.push({ id, actor, action, resource, detail, created_at });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("INSERT INTO api_tokens")) {
+            const [id, name, token_hash, scopes, created_at] = args;
+            tables.api_tokens.set(String(id), { id, name, token_hash, scopes, created_at, revoked_at: "", last_used_at: "" });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("UPDATE api_tokens SET revoked_at = ? WHERE id = ?")) {
+            const row = tables.api_tokens.get(String(args[1]));
+            if (!row || row.revoked_at) return { meta: { changes: 0 } };
+            tables.api_tokens.set(String(args[1]), { ...row, revoked_at: args[0] });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")) {
+            const row = tables.api_tokens.get(String(args[1]));
+            if (row) tables.api_tokens.set(String(args[1]), { ...row, last_used_at: args[0] });
+            return { meta: { changes: row ? 1 : 0 } };
+          }
+          if (n.startsWith("INSERT INTO memories")) {
+            const [id, category, content, tags, source_agent, importance, updated_at, created_at] = args;
+            tables.memories.set(String(id), { id, category, content, tags, source_agent, importance, updated_at, created_at });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("INSERT INTO tasks")) {
+            const [id, title, status, notes, project, tags, source_agent, updated_at, created_at] = args;
+            tables.tasks.set(String(id), { id, title, status, notes, project, tags, source_agent, updated_at, created_at });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("INSERT INTO contexts")) {
+            const [id, slug, title, summary, project, source_agent, tags, sha256, size_bytes, r2_key, preview, updated_at, created_at] = args;
+            tables.contexts.set(String(slug), {
+              id, slug, title, summary, project, source_agent, tags, sha256, size_bytes, r2_key, preview, version: 1, share_token_hash: "", updated_at, created_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (n.startsWith("INSERT INTO projects")) {
+            const [slug, name, description, root_path, tags, source_device, updated_at, created_at] = args;
+            tables.projects.set(String(slug), { slug, name, description, root_path, tags, file_count: 0, total_bytes: 0, source_device, updated_at, created_at });
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        },
+      };
+      return stmt;
+    },
+  } as unknown as D1Database;
+
+  return { VAULT_DB, VAULT_BUCKET, VAULT_NAME: "Open Agent Vault", VAULT_API_KEY: apiKey, _r2Store: r2Store };
+}
+
+describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallback & E2EE UI", () => {
+  const app = createApp();
+
+  it("snapshots vault_items versions, reverts byte-identically, and logs audit events", async () => {
+    const env = createPlatformMockEnv();
+    const auth = { Authorization: "Bearer master-secret-key", "Content-Type": "application/json" };
+
+    await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      { method: "PUT", headers: auth, body: JSON.stringify({ content: "# Rules v1" }) },
+      env,
+    );
+    await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      { method: "PUT", headers: auth, body: JSON.stringify({ content: "# Rules v2" }) },
+      env,
+    );
+
+    const hist = await app.request("/api/versions/rule/codex%2FAGENTS.md", { headers: auth }, env);
+    expect(hist.status).toBe(200);
+    expect(await hist.json()).toMatchObject({
+      versions: [{ version: 2 }, { version: 1 }],
+    });
+
+    const rev = await app.request("/api/versions/rule/codex%2FAGENTS.md/1/revert", { method: "POST", headers: auth }, env);
+    expect(rev.status).toBe(200);
+    expect(await rev.json()).toMatchObject({ revertedFromVersion: 1, item: { version: 3 } });
+
+    const current = await app.request("/api/items/rule/codex%2FAGENTS.md", { headers: auth }, env);
+    expect(await current.json()).toMatchObject({ item: { content: "# Rules v1", version: 3 } });
+
+    // Audit log records upserts + revert
+    const audit = await app.request("/api/audit?limit=10", { headers: auth }, env);
+    expect(audit.status).toBe(200);
+    const auditData = (await audit.json()) as { logs: Array<{ action: string }> };
+    expect(auditData.logs.some((l) => l.action === "version.revert")).toBe(true);
+    expect(auditData.logs.some((l) => l.action === "item.upsert")).toBe(true);
+  });
+
+  it("enforces scoped API tokens (read, project:<slug>, webhook, admin) and revocation", async () => {
+    const env = createPlatformMockEnv();
+    const adminAuth = { Authorization: "Bearer master-secret-key", "Content-Type": "application/json" };
+
+    const readTokRes = await app.request(
+      "/api/tokens",
+      { method: "POST", headers: adminAuth, body: JSON.stringify({ name: "ci-reader", scopes: ["read"] }) },
+      env,
+    );
+    expect(readTokRes.status).toBe(201);
+    const { token: readMeta, rawToken: readTok } = (await readTokRes.json()) as {
+      token: { id: string };
+      rawToken: string;
+    };
+
+    const projTokRes = await app.request(
+      "/api/tokens",
+      { method: "POST", headers: adminAuth, body: JSON.stringify({ name: "alpha-bot", scopes: ["project:alpha"] }) },
+      env,
+    );
+    const { rawToken: alphaTok } = (await projTokRes.json()) as { rawToken: string };
+
+    // Read token can GET items, blocked (403) on PUT items and /api/tokens
+    expect((await app.request("/api/items", { headers: { Authorization: `Bearer ${readTok}` } }, env)).status).toBe(200);
+    expect(
+      (
+        await app.request(
+          "/api/items/rule/test.md",
+          { method: "PUT", headers: { Authorization: `Bearer ${readTok}`, "Content-Type": "application/json" }, body: JSON.stringify({ content: "x" }) },
+          env,
+        )
+      ).status,
+    ).toBe(403);
+    expect((await app.request("/api/tokens", { headers: { Authorization: `Bearer ${readTok}` } }, env)).status).toBe(403);
+
+    // Project-scoped token allowed on project:alpha, blocked (403) on project:beta
+    expect(
+      (
+        await app.request(
+          "/api/projects/alpha/sync",
+          { method: "POST", headers: { Authorization: `Bearer ${alphaTok}`, "Content-Type": "application/json" }, body: JSON.stringify({ files: [] }) },
+          env,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request(
+          "/api/projects/beta/sync",
+          { method: "POST", headers: { Authorization: `Bearer ${alphaTok}`, "Content-Type": "application/json" }, body: JSON.stringify({ files: [] }) },
+          env,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Revoking token immediately returns 401
+    expect((await app.request(`/api/tokens/${readMeta.id}`, { method: "DELETE", headers: adminAuth }, env)).status).toBe(200);
+    expect((await app.request("/api/items", { headers: { Authorization: `Bearer ${readTok}` } }, env)).status).toBe(401);
+  });
+
+  it("handles iOS/Telegram/Feishu webhooks, blocks secrets (422), and serves E2EE decrypt UI safely", async () => {
+    const env = createPlatformMockEnv();
+    const adminAuth = { Authorization: "Bearer master-secret-key", "Content-Type": "application/json" };
+
+    const whTokRes = await app.request(
+      "/api/tokens",
+      { method: "POST", headers: adminAuth, body: JSON.stringify({ name: "mobile-hook", scopes: ["webhook"] }) },
+      env,
+    );
+    const { rawToken: whTok } = (await whTokRes.json()) as { rawToken: string };
+    const whAuth = { Authorization: `Bearer ${whTok}`, "Content-Type": "application/json" };
+
+    // Feishu URL challenge
+    const challenge = await app.request(
+      "/api/ingress/webhook",
+      { method: "POST", headers: whAuth, body: JSON.stringify({ type: "url_verification", challenge: "xyz-123" }) },
+      env,
+    );
+    expect(challenge.status).toBe(200);
+    expect(await challenge.json()).toEqual({ challenge: "xyz-123" });
+
+    // iOS Shortcut -> task
+    const ios = await app.request(
+      "/api/ingress/webhook",
+      { method: "POST", headers: whAuth, body: JSON.stringify({ text: "Buy coffee", kind: "task", project: "life" }) },
+      env,
+    );
+    expect(ios.status).toBe(201);
+
+    // Telegram Bot -> memory
+    const tg = await app.request(
+      "/api/ingress/webhook",
+      { method: "POST", headers: whAuth, body: JSON.stringify({ message: { text: "Remember to benchmark FTS5", from: { username: "sean" } } }) },
+      env,
+    );
+    expect(tg.status).toBe(201);
+
+    // Feishu event -> memory
+    const feishu = await app.request(
+      "/api/ingress/webhook",
+      { method: "POST", headers: whAuth, body: JSON.stringify({ event: { message: { content: JSON.stringify({ text: "Ship v2 platform" }) } } }) },
+      env,
+    );
+    expect(feishu.status).toBe(201);
+
+    // Secret blocked with 422
+    const leak = await app.request(
+      "/api/ingress/webhook",
+      { method: "POST", headers: whAuth, body: JSON.stringify({ text: "OPENAI=sk-proj-1234567890abcdefghijklmnop" }) },
+      env,
+    );
+    expect(leak.status).toBe(422);
+
+    // Dashboard has E2EE decrypt button and zero inline onclick
+    const html = await (await app.request("/", {}, env)).text();
+    expect(html).toContain('id="e2eeDecryptBtn"');
+    expect(html).not.toContain("onclick=");
+  });
+});

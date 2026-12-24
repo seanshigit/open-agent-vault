@@ -41,6 +41,19 @@ import {
 import { exportVaultBundle } from "./export";
 import { handleMcpRequest } from "./mcp";
 import {
+  authenticateScopedToken,
+  createApiToken,
+  handleWebhookIngress,
+  hasScope,
+  listApiTokens,
+  listAuditLogs,
+  listItemVersions,
+  recordAudit,
+  revertItemToVersion,
+  revokeApiToken,
+  type AuthPrincipal,
+} from "./platform";
+import {
   deleteProject,
   getProject,
   getProjectFile,
@@ -56,8 +69,12 @@ type AppBindings = Cloudflare.Env & {
   VAULT_API_KEY?: string;
 };
 
+type AppVariables = {
+  auth: AuthPrincipal;
+};
+
 export function createApp() {
-  const app = new Hono<{ Bindings: AppBindings }>();
+  const app = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
   app.use("/api/*", cors());
   app.use("/mcp", cors());
@@ -95,8 +112,11 @@ export function createApp() {
     });
   });
 
-  // Bearer token guard for all mutating/private API and MCP endpoints.
-  const requireAuth: MiddlewareHandler<{ Bindings: AppBindings }> = async (c, next) => {
+  // Bearer token guard supporting master VAULT_API_KEY (admin) and scoped api_tokens.
+  const requireAuth: MiddlewareHandler<{ Bindings: AppBindings; Variables: AppVariables }> = async (
+    c,
+    next,
+  ) => {
     const expected = c.env.VAULT_API_KEY;
     if (!expected) {
       return c.json(
@@ -105,11 +125,36 @@ export function createApp() {
       );
     }
     const provided = extractBearerToken(c.req.header("Authorization"));
-    if (!provided || !(await timingSafeEqualStrings(provided, expected))) {
+    if (!provided) {
       return c.json({ error: "Unauthorized" }, 401);
     }
-    await next();
+    if (await timingSafeEqualStrings(provided, expected)) {
+      c.set("auth", { actor: "master", scopes: ["admin"] });
+      await next();
+      return;
+    }
+    if (provided.startsWith("oav_")) {
+      await ensureSchema(c.env.VAULT_DB);
+      const principal = await authenticateScopedToken(c.env as VaultEnv, provided);
+      if (principal) {
+        c.set("auth", principal);
+        await next();
+        return;
+      }
+    }
+    return c.json({ error: "Unauthorized" }, 401);
   };
+
+  function checkScope(
+    c: { get: (k: "auth") => AuthPrincipal; json: (body: unknown, status: 403) => Response },
+    required: string,
+  ): Response | null {
+    const auth = c.get("auth");
+    if (!hasScope(auth.scopes, required)) {
+      return c.json({ error: "Forbidden: insufficient token scope" }, 403);
+    }
+    return null;
+  }
 
   app.use("/api/*", async (c, next) =>
     c.req.path === "/api/health" ? next() : requireAuth(c, next),
@@ -117,7 +162,10 @@ export function createApp() {
   app.use("/mcp", requireAuth);
 
   // Bootstrap D1 schema once per isolate after auth succeeds so unauthenticated traffic never hits D1.
-  const ensureDb: MiddlewareHandler<{ Bindings: AppBindings }> = async (c, next) => {
+  const ensureDb: MiddlewareHandler<{ Bindings: AppBindings; Variables: AppVariables }> = async (
+    c,
+    next,
+  ) => {
     await ensureSchema(c.env.VAULT_DB);
     await next();
   };
@@ -125,6 +173,39 @@ export function createApp() {
     c.req.path === "/api/health" ? next() : ensureDb(c, next),
   );
   app.use("/mcp", ensureDb);
+
+  // Default scope guard across /api/* (fine-grained project/admin/webhook checks also enforced per route).
+  app.use("/api/*", async (c, next) => {
+    if (c.req.path === "/api/health") return next();
+    const path = c.req.path;
+    const method = c.req.method;
+    if (path.startsWith("/api/tokens") || path.startsWith("/api/audit")) {
+      const denied = checkScope(c, "admin");
+      if (denied) return denied;
+    } else if (path === "/api/ingress/webhook") {
+      const denied = checkScope(c, "webhook");
+      if (denied) return denied;
+    } else if (path.startsWith("/api/projects/")) {
+      const seg = path.slice("/api/projects/".length).split("/")[0] || "";
+      if (seg === "search") {
+        const proj = c.req.query("project");
+        const reqScope = proj ? `project:${proj}:read` : "read";
+        const denied = checkScope(c, reqScope);
+        if (denied) return denied;
+      } else if (seg) {
+        const mode = method === "GET" || path.endsWith("/pull") ? "read" : "write";
+        const denied = checkScope(c, `project:${decodeURIComponent(seg)}:${mode}`);
+        if (denied) return denied;
+      }
+    } else if (method === "GET" || path === "/api/sync/pull") {
+      const denied = checkScope(c, "read");
+      if (denied) return denied;
+    } else {
+      const denied = checkScope(c, "write");
+      if (denied) return denied;
+    }
+    await next();
+  });
 
   app.get("/api/summary", async (c) => {
     const summary = await getVaultSummary(c.env as VaultEnv);
@@ -195,6 +276,14 @@ export function createApp() {
       expectedSha256: body.expectedSha256,
       force: body.force,
     });
+    if (!result.unchanged) {
+      await recordAudit(c.env as VaultEnv, {
+        actor: c.get("auth").actor,
+        action: "item.upsert",
+        resource: `${kind}/${slug}`,
+        detail: `v${result.item.version}`,
+      });
+    }
     return c.json(result);
   });
 
@@ -537,7 +626,90 @@ export function createApp() {
   app.delete("/api/contexts/:slug", async (c) => {
     const deleted = await deleteContext(c.env as VaultEnv, c.req.param("slug"));
     if (!deleted) return c.json({ error: "Not found" }, 404);
+    await recordAudit(c.env as VaultEnv, {
+      actor: c.get("auth").actor,
+      action: "context.delete",
+      resource: `context/${c.req.param("slug")}`,
+    });
     return c.json({ deleted: true });
+  });
+
+  // --- v2 Platform: Version History, Audit Logs, Scoped Tokens, Webhook Ingress ---
+  app.get("/api/versions/:kind/:slug{.+}", async (c) => {
+    const kind = c.req.param("kind");
+    const slug = decodeURIComponent(c.req.param("slug"));
+    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
+    const versions = await listItemVersions(c.env as VaultEnv, kind, slug);
+    return c.json({ versions });
+  });
+
+  app.post("/api/versions/:kind/*", async (c) => {
+    const match = /^\/api\/versions\/(skill|rule|knowledge)\/(.+)\/(\d+)\/revert$/.exec(c.req.path);
+    if (!match) {
+      return c.json({ error: "Invalid revert path (expected /api/versions/:kind/:slug/:version/revert)" }, 400);
+    }
+    const kind = match[1] as VaultItemKind;
+    const slug = decodeURIComponent(match[2]!);
+    const version = Number(match[3]);
+    const reverted = await revertItemToVersion(
+      c.env as VaultEnv,
+      kind,
+      slug,
+      version,
+      c.get("auth").actor,
+    );
+    if (!reverted) return c.json({ error: "Version not found" }, 404);
+    return c.json(reverted);
+  });
+
+  app.get("/api/audit", async (c) => {
+    const logs = await listAuditLogs(c.env as VaultEnv, {
+      limit: Number(c.req.query("limit") || 50),
+      action: c.req.query("action"),
+      actor: c.req.query("actor"),
+    });
+    return c.json({ logs });
+  });
+
+  app.post("/api/tokens", async (c) => {
+    const body = await c.req.json<{ name?: string; scopes?: string[] }>();
+    const created = await createApiToken(c.env as VaultEnv, {
+      name: body.name ?? "",
+      scopes: body.scopes ?? [],
+    });
+    await recordAudit(c.env as VaultEnv, {
+      actor: c.get("auth").actor,
+      action: "token.create",
+      resource: `token/${created.token.id}`,
+      detail: `name=${created.token.name}, scopes=${created.token.scopes.join(",")}`,
+    });
+    return c.json(created, 201);
+  });
+
+  app.get("/api/tokens", async (c) => {
+    const tokens = await listApiTokens(c.env as VaultEnv);
+    return c.json({ tokens });
+  });
+
+  app.delete("/api/tokens/:id", async (c) => {
+    const id = c.req.param("id");
+    const revoked = await revokeApiToken(c.env as VaultEnv, id);
+    if (!revoked) return c.json({ error: "Not found" }, 404);
+    await recordAudit(c.env as VaultEnv, {
+      actor: c.get("auth").actor,
+      action: "token.revoke",
+      resource: `token/${id}`,
+    });
+    return c.json({ revoked: true });
+  });
+
+  app.post("/api/ingress/webhook", async (c) => {
+    const payload = await c.req.json<Record<string, unknown>>();
+    const res = await handleWebhookIngress(c.env as VaultEnv, payload, c.get("auth").actor);
+    if (res.challenge !== undefined) {
+      return c.json({ challenge: res.challenge }, 200);
+    }
+    return c.json(res, 201);
   });
 
   app.post("/mcp", async (c) => {

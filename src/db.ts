@@ -234,6 +234,38 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_contexts_updated ON contexts (updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_contexts_project_updated ON contexts (project, updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_contexts_share_token ON contexts (share_token_hash)`,
+  `CREATE TABLE IF NOT EXISTS vault_versions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('skill', 'rule', 'knowledge')),
+    slug TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    r2_key TEXT NOT NULL,
+    source_device TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(kind, slug, version)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_vault_versions_lookup ON vault_versions (kind, slug, version DESC)`,
+  `CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS api_tokens (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    scopes TEXT NOT NULL DEFAULT '["read"]',
+    created_at TEXT NOT NULL,
+    revoked_at TEXT NOT NULL DEFAULT '',
+    last_used_at TEXT NOT NULL DEFAULT ''
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens (token_hash)`,
 ] as const;
 
 const schemaReady = new WeakMap<D1Database, Promise<void>>();
@@ -374,10 +406,48 @@ export function normalizeSlug(slug: string): string {
 const COMPACT_ITEM_COLUMNS =
   "id, kind, slug, title, target_path, tags, sha256, size_bytes, r2_key, source_device, version, updated_at, created_at";
 
+function sanitizeFtsQuery(raw: string): string {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/["'()*^:]/g, ""))
+    .filter(Boolean);
+  return tokens.map((t) => `"${t}"`).join(" ");
+}
+
 export async function listVaultItems(
   env: VaultEnv,
   opts: { kind?: VaultItemKind; query?: string; limit?: number; compact?: boolean } = {},
 ): Promise<VaultItemMeta[]> {
+  const limit = clampLimit(opts.limit);
+  const cols = opts.compact ? COMPACT_ITEM_COLUMNS : "*";
+
+  if (opts.query?.trim()) {
+    const ftsQuery = sanitizeFtsQuery(opts.query);
+    if (ftsQuery) {
+      try {
+        const ftsCols = opts.compact
+          ? "v.id, v.kind, v.slug, v.title, v.target_path, v.tags, v.sha256, v.size_bytes, v.r2_key, v.source_device, v.version, v.updated_at, v.created_at"
+          : "v.*";
+        const kindClause = opts.kind ? "AND v.kind = ?" : "";
+        const binds: unknown[] = opts.kind ? [ftsQuery, opts.kind, limit] : [ftsQuery, limit];
+        const ftsRes = await env.VAULT_DB.prepare(
+          `SELECT ${ftsCols} FROM vault_items v
+           JOIN vault_items_fts f ON f.item_id = v.id
+           WHERE vault_items_fts MATCH ? ${kindClause}
+           ORDER BY bm25(vault_items_fts) LIMIT ?`,
+        )
+          .bind(...binds)
+          .all<VaultItemRow>();
+        if (ftsRes.results && ftsRes.results.length > 0) {
+          return ftsRes.results.map(mapItemRow);
+        }
+      } catch {
+        // Fallback to LIKE search when FTS5 virtual table is unavailable (e.g. mock D1)
+      }
+    }
+  }
+
   const clauses: string[] = [];
   const binds: unknown[] = [];
 
@@ -392,8 +462,7 @@ export async function listVaultItems(
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  binds.push(clampLimit(opts.limit));
-  const cols = opts.compact ? COMPACT_ITEM_COLUMNS : "*";
+  binds.push(limit);
 
   const result = await env.VAULT_DB.prepare(
     `SELECT ${cols} FROM vault_items ${where} ORDER BY updated_at DESC LIMIT ?`,
@@ -401,7 +470,18 @@ export async function listVaultItems(
     .bind(...binds)
     .all<VaultItemRow>();
 
-  return (result.results ?? []).map(mapItemRow);
+  const mapped = (result.results ?? []).map(mapItemRow);
+  if (opts.query?.trim()) {
+    const needle = opts.query.trim().toLowerCase();
+    mapped.sort((a, b) => {
+      const score = (x: VaultItemMeta) =>
+        (x.slug.toLowerCase().includes(needle) ? 4 : 0) +
+        (x.title.toLowerCase().includes(needle) ? 3 : 0) +
+        (x.preview.toLowerCase().includes(needle) ? 1 : 0);
+      return score(b) - score(a);
+    });
+  }
+  return mapped;
 }
 
 async function readR2Blob(env: VaultEnv, row: VaultItemRow): Promise<VaultItemWithContent> {
@@ -605,12 +685,34 @@ export async function upsertVaultItem(
     return { item: mapItemRow(existing), unchanged: true };
   }
 
-  await putR2Blob(env.VAULT_BUCKET, item);
-
   const id = existing?.id ?? crypto.randomUUID();
   const version = existing ? existing.version + 1 : 1;
   const createdAt = existing?.created_at ?? now;
+  const versionR2Key = `versions/${item.kind}/${item.cleanSlug}/v${version}`;
+
+  await putR2Blob(env.VAULT_BUCKET, item);
+  await env.VAULT_BUCKET.put(versionR2Key, item.content, {
+    httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+    customMetadata: { kind: item.kind, slug: item.cleanSlug, version: String(version), sha256: item.digest },
+  });
+
   await buildUpsertStatement(env.VAULT_DB, item, existing, id, version, device, now).run();
+  await env.VAULT_DB.prepare(
+    `INSERT INTO vault_versions (id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      crypto.randomUUID(),
+      item.kind,
+      item.cleanSlug,
+      version,
+      item.digest,
+      item.sizeBytes,
+      versionR2Key,
+      device,
+      now,
+    )
+    .run();
 
   return {
     item: {
@@ -700,13 +802,35 @@ export async function batchUpsertVaultItems(
   }
 
   if (toWrite.length > 0) {
-    await Promise.all(toWrite.map(({ item }) => putR2Blob(env.VAULT_BUCKET, item)));
+    await Promise.all(
+      toWrite.flatMap(({ item, version }) => [
+        putR2Blob(env.VAULT_BUCKET, item),
+        env.VAULT_BUCKET.put(`versions/${item.kind}/${item.cleanSlug}/v${version}`, item.content, {
+          httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+          customMetadata: { kind: item.kind, slug: item.cleanSlug, version: String(version), sha256: item.digest },
+        }),
+      ]),
+    );
   }
 
   const syncSummary = `updated=${toWrite.length}, unchanged=${results.length - toWrite.length}, blocked=${opts.blockedCount ?? 0}, conflicts=${conflicts.length}`;
-  const writeStmts = toWrite.map(({ item, existing, id, version }) =>
+  const writeStmts = toWrite.flatMap(({ item, existing, id, version }) => [
     buildUpsertStatement(env.VAULT_DB, item, existing, id, version, opts.device, now),
-  );
+    env.VAULT_DB.prepare(
+      `INSERT INTO vault_versions (id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      item.kind,
+      item.cleanSlug,
+      version,
+      item.digest,
+      item.sizeBytes,
+      `versions/${item.kind}/${item.cleanSlug}/v${version}`,
+      opts.device,
+      now,
+    ),
+  ]);
   writeStmts.push(
     env.VAULT_DB.prepare(
       "INSERT INTO sync_events (id, device, action, summary, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -741,6 +865,33 @@ export async function listMemories(
   env: VaultEnv,
   opts: { category?: string; query?: string; limit?: number } = {},
 ): Promise<MemoryRecord[]> {
+  const limit = clampLimit(opts.limit);
+
+  if (opts.query?.trim()) {
+    const ftsQuery = sanitizeFtsQuery(opts.query);
+    if (ftsQuery) {
+      try {
+        const catClause = opts.category?.trim() ? "AND m.category = ?" : "";
+        const binds: unknown[] = opts.category?.trim()
+          ? [ftsQuery, opts.category.trim(), limit]
+          : [ftsQuery, limit];
+        const ftsRes = await env.VAULT_DB.prepare(
+          `SELECT m.* FROM memories m
+           JOIN memories_fts f ON f.mem_id = m.id
+           WHERE memories_fts MATCH ? ${catClause}
+           ORDER BY bm25(memories_fts) LIMIT ?`,
+        )
+          .bind(...binds)
+          .all<MemoryRow>();
+        if (ftsRes.results && ftsRes.results.length > 0) {
+          return ftsRes.results.map(mapMemoryRow);
+        }
+      } catch {
+        // Fallback to LIKE
+      }
+    }
+  }
+
   const clauses: string[] = [];
   const binds: unknown[] = [];
 
@@ -755,7 +906,7 @@ export async function listMemories(
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  binds.push(clampLimit(opts.limit));
+  binds.push(limit);
 
   const result = await env.VAULT_DB.prepare(
     `SELECT * FROM memories ${where} ORDER BY importance DESC, updated_at DESC LIMIT ?`,

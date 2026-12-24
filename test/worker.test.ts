@@ -26,6 +26,9 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
     projects: new Map<string, Record<string, unknown>>(),
     project_files: new Map<string, Record<string, unknown>>(),
     contexts: new Map<string, Record<string, unknown>>(),
+    vault_versions: [] as Array<Record<string, unknown>>,
+    audit_logs: [] as Array<Record<string, unknown>>,
+    api_tokens: new Map<string, Record<string, unknown>>(),
   };
   let batchCalls = 0;
   let failNextBatch = false;
@@ -118,6 +121,18 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
             const hash = String(args[0]);
             for (const row of tables.contexts.values()) {
               if (row.share_token_hash && row.share_token_hash === hash) return row as T;
+            }
+            return null;
+          }
+          if (normalized.startsWith("SELECT * FROM vault_versions WHERE kind = ? AND slug = ? AND version = ?")) {
+            const row = tables.vault_versions.find(
+              (v) => v.kind === args[0] && v.slug === args[1] && Number(v.version) === Number(args[2]),
+            );
+            return (row ?? null) as T | null;
+          }
+          if (normalized.startsWith("SELECT * FROM api_tokens WHERE token_hash = ? AND revoked_at = ''")) {
+            for (const row of tables.api_tokens.values()) {
+              if (row.token_hash === args[0] && !row.revoked_at) return row as T;
             }
             return null;
           }
@@ -266,6 +281,18 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
           }
           if (normalized.startsWith("SELECT * FROM sync_events")) {
             return { results: tables.sync_events as T[] };
+          }
+          if (normalized.startsWith("SELECT * FROM vault_versions WHERE kind = ? AND slug = ?")) {
+            const rows = tables.vault_versions
+              .filter((v) => v.kind === args[0] && v.slug === args[1])
+              .sort((a, b) => Number(b.version) - Number(a.version));
+            return { results: rows as T[] };
+          }
+          if (normalized.startsWith("SELECT * FROM audit_logs")) {
+            return { results: [...tables.audit_logs].reverse() as T[] };
+          }
+          if (normalized.startsWith("SELECT id, name, scopes, created_at, revoked_at, last_used_at FROM api_tokens")) {
+            return { results: Array.from(tables.api_tokens.values()) as T[] };
           }
           return { results: [] as T[] };
         },
@@ -416,6 +443,32 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
               }
             }
             return { meta: { changes: 0 } };
+          }
+          if (normalized.startsWith("INSERT INTO vault_versions")) {
+            const [id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at] = args;
+            tables.vault_versions.push({ id, kind, slug, version, sha256, size_bytes, r2_key, source_device, created_at });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("INSERT INTO audit_logs")) {
+            const [id, actor, action, resource, detail, created_at] = args;
+            tables.audit_logs.push({ id, actor, action, resource, detail, created_at });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("INSERT INTO api_tokens")) {
+            const [id, name, token_hash, scopes, created_at] = args;
+            tables.api_tokens.set(String(id), { id, name, token_hash, scopes, created_at, revoked_at: "", last_used_at: "" });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("UPDATE api_tokens SET revoked_at = ? WHERE id = ?")) {
+            const row = tables.api_tokens.get(String(args[1]));
+            if (!row || row.revoked_at) return { meta: { changes: 0 } };
+            tables.api_tokens.set(String(args[1]), { ...row, revoked_at: args[0] });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")) {
+            const row = tables.api_tokens.get(String(args[1]));
+            if (row) tables.api_tokens.set(String(args[1]), { ...row, last_used_at: args[0] });
+            return { meta: { changes: row ? 1 : 0 } };
           }
           return { meta: { changes: 0 } };
         },

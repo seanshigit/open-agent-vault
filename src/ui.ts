@@ -148,6 +148,8 @@ export function renderDashboardHtml(vaultName: string): string {
       <span class="badge">Cloudflare Workers · D1 + R2 · MCP</span>
     </div>
     <div class="row">
+      <input id="e2eePass" type="password" placeholder="E2EE passphrase (optional)" class="hidden" style="width:185px" />
+      <button id="e2eeDecryptBtn" class="secondary hidden">Decrypt E2EE</button>
       <button id="exportBundleBtn" class="secondary hidden">Export AI Bundle</button>
       <button id="refreshBtn" class="secondary hidden">Refresh</button>
       <button id="logoutBtn" class="secondary hidden">Disconnect</button>
@@ -597,6 +599,8 @@ export function renderDashboardHtml(vaultName: string): string {
         await loadAll();
         $("authCard").classList.add("hidden");
         $("app").classList.remove("hidden");
+        $("e2eePass").classList.remove("hidden");
+        $("e2eeDecryptBtn").classList.remove("hidden");
         $("exportBundleBtn").classList.remove("hidden");
         $("refreshBtn").classList.remove("hidden");
         $("logoutBtn").classList.remove("hidden");
@@ -606,7 +610,43 @@ export function renderDashboardHtml(vaultName: string): string {
       }
     }
 
+    async function decryptE2eeEnvelope(envelopeStr, passphrase) {
+      const prefix = "oav-e2ee-v1:";
+      if (!envelopeStr.startsWith(prefix)) return envelopeStr;
+      const envObj = JSON.parse(atob(envelopeStr.slice(prefix.length).trim()));
+      const b64ToBytes = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey("raw", enc.encode(passphrase), "PBKDF2", false, ["deriveKey"]);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt: b64ToBytes(envObj.salt), iterations: envObj.iter || 100000, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"],
+      );
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: b64ToBytes(envObj.iv) },
+        aesKey,
+        b64ToBytes(envObj.ct),
+      );
+      return new TextDecoder().decode(plain);
+    }
+
     $("connectBtn").onclick = connect;
+    $("e2eeDecryptBtn").onclick = async () => {
+      const pass = $("e2eePass").value;
+      if (!pass) return toast("Enter E2EE passphrase first");
+      let count = 0;
+      for (const el of [$("newItemContent"), $("ctxContent")]) {
+        if (el && el.value.startsWith("oav-e2ee-v1:")) {
+          try {
+            el.value = await decryptE2eeEnvelope(el.value, pass);
+            count += 1;
+          } catch { return toast("Decryption failed: wrong passphrase"); }
+        }
+      }
+      toast(count ? "Decrypted " + count + " E2EE editor(s)" : "Open an encrypted item/context first");
+    };
     $("exportBundleBtn").onclick = async () => {
       try {
         const bundle = await api("/api/export/bundle");

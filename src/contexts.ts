@@ -129,6 +129,46 @@ export async function listContexts(
   env: VaultEnv,
   opts: { query?: string; project?: string; sourceAgent?: string; limit?: number } = {},
 ): Promise<ContextMeta[]> {
+  const limit = clampLimit(opts.limit);
+
+  if (opts.query?.trim()) {
+    const ftsQuery = opts.query
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.replace(/["'()*^:]/g, ""))
+      .filter(Boolean)
+      .map((t) => `"${t}"`)
+      .join(" ");
+    if (ftsQuery) {
+      try {
+        const extra: string[] = [];
+        const binds: unknown[] = [ftsQuery];
+        if (opts.project?.trim()) {
+          extra.push("AND c.project = ?");
+          binds.push(opts.project.trim());
+        }
+        if (opts.sourceAgent?.trim()) {
+          extra.push("AND c.source_agent = ?");
+          binds.push(opts.sourceAgent.trim());
+        }
+        binds.push(limit);
+        const ftsRes = await env.VAULT_DB.prepare(
+          `SELECT c.* FROM contexts c
+           JOIN contexts_fts f ON f.ctx_id = c.id
+           WHERE contexts_fts MATCH ? ${extra.join(" ")}
+           ORDER BY bm25(contexts_fts) LIMIT ?`,
+        )
+          .bind(...binds)
+          .all<ContextRow>();
+        if (ftsRes.results && ftsRes.results.length > 0) {
+          return ftsRes.results.map(mapContextRow);
+        }
+      } catch {
+        // Fallback to LIKE
+      }
+    }
+  }
+
   const clauses: string[] = [];
   const binds: unknown[] = [];
 
@@ -147,7 +187,7 @@ export async function listContexts(
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  binds.push(clampLimit(opts.limit));
+  binds.push(limit);
 
   const res = await env.VAULT_DB.prepare(
     `SELECT * FROM contexts ${where} ORDER BY updated_at DESC LIMIT ?`,
@@ -155,7 +195,19 @@ export async function listContexts(
     .bind(...binds)
     .all<ContextRow>();
 
-  return (res.results ?? []).map(mapContextRow);
+  const mapped = (res.results ?? []).map(mapContextRow);
+  if (opts.query?.trim()) {
+    const needle = opts.query.trim().toLowerCase();
+    mapped.sort((a, b) => {
+      const score = (x: ContextMeta) =>
+        (x.slug.toLowerCase().includes(needle) ? 4 : 0) +
+        (x.title.toLowerCase().includes(needle) ? 3 : 0) +
+        (x.summary.toLowerCase().includes(needle) ? 2 : 0) +
+        (x.preview.toLowerCase().includes(needle) ? 1 : 0);
+      return score(b) - score(a);
+    });
+  }
+  return mapped;
 }
 
 export async function getContext(

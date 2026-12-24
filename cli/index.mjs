@@ -12,6 +12,26 @@ import {
   pushToDrive,
   validateDriveName,
 } from "./drives.mjs";
+import {
+  SUPPORTED_TARGETS,
+  compileAllTargets,
+  compileRulesForTarget,
+  findLatestTranscript,
+  parseSessionTranscript,
+  syncCompiledRules,
+} from "./adapters.mjs";
+import {
+  decryptContent,
+  encryptContent,
+  isEncryptedEnvelope,
+  resolvePassphrase,
+} from "./e2ee.mjs";
+import {
+  getDaemonStatus,
+  installDaemon,
+  startVaultWatcher,
+  uninstallDaemon,
+} from "./watch.mjs";
 
 const CONFIG_PATH = path.join(os.homedir(), ".open-agent-vault.json");
 const STATE_PATH = path.join(os.homedir(), ".open-agent-vault-state.json");
@@ -348,9 +368,16 @@ async function cmdPush(flags) {
     return;
   }
 
+  const useE2ee = Boolean(flags.e2ee);
+  const passphrase = useE2ee ? resolvePassphrase(flags) : "";
   const { items: remote } = await apiRequest(cfg, "/api/items?limit=500&compact=1");
   const remoteMap = new Map(remote.map((r) => [`${r.kind}:${r.slug}`, r.sha256]));
-  const changed = local.filter((a) => remoteMap.get(`${a.kind}:${a.slug}`) !== a.sha256);
+  const changed = useE2ee
+    ? local.filter(
+        (a) =>
+          state[`${a.kind}:${a.slug}`] !== a.sha256 || !remoteMap.has(`${a.kind}:${a.slug}`),
+      )
+    : local.filter((a) => remoteMap.get(`${a.kind}:${a.slug}`) !== a.sha256);
 
   if (changed.length === 0 && !flags.force) {
     for (const a of local) {
@@ -379,9 +406,13 @@ async function cmdPush(flags) {
             kind,
             slug,
             title,
-            content,
+            content: useE2ee ? encryptContent(content, passphrase) : content,
             targetPath,
-            expectedSha256: flags.force ? undefined : (state[`${kind}:${slug}`] ?? ""),
+            expectedSha256: flags.force
+              ? undefined
+              : useE2ee
+                ? (remoteMap.get(`${kind}:${slug}`) ?? "")
+                : (state[`${kind}:${slug}`] ?? ""),
           })),
         }),
       }),
@@ -485,6 +516,10 @@ async function cmdPull(flags) {
       skipped += 1;
       continue;
     }
+    let outputContent = item.content;
+    if (isEncryptedEnvelope(outputContent) && (flags.e2ee || flags.passphrase || process.env.OAV_E2EE_PASSPHRASE)) {
+      outputContent = decryptContent(outputContent, resolvePassphrase(flags));
+    }
     if (entry.exists) {
       if (!flags["no-backup"]) {
         fs.copyFileSync(entry.abs, `${entry.abs}.bak`);
@@ -492,8 +527,8 @@ async function cmdPull(flags) {
     } else {
       fs.mkdirSync(path.dirname(entry.abs), { recursive: true });
     }
-    fs.writeFileSync(entry.abs, item.content, "utf8");
-    state[entry.key] = entry.meta.sha256;
+    fs.writeFileSync(entry.abs, outputContent, "utf8");
+    state[entry.key] = isEncryptedEnvelope(item.content) ? sha256(outputContent) : entry.meta.sha256;
     written += 1;
     console.log(`  [pulled] ${entry.meta.kind}/${entry.meta.slug} -> ${entry.meta.targetPath}`);
   }
@@ -1013,6 +1048,204 @@ async function cmdDrive(sub, rest, flags) {
   throw new Error("Usage: oav drive <detect|add|list|remove|push|pull> ...");
 }
 
+async function cmdWatch(flags) {
+  const cfg = loadConfig();
+  const debounceMs = flags.debounce ? Number(flags.debounce) : 3000;
+  const watchPaths = [
+    ...(cfg.rules || DEFAULT_RULE_FILES).map((r) => r.targetPath),
+    ...(cfg.skillRoots || DEFAULT_SKILL_ROOTS),
+    ...(cfg.knowledge || []).map((k) => k.targetPath),
+  ];
+
+  const watcher = startVaultWatcher(
+    watchPaths,
+    async (changedFiles) => {
+      console.log(`[watch] Detected ${changedFiles.length} change(s); syncing...`);
+      try {
+        await cmdPush(flags);
+      } catch (err) {
+        console.error(`[watch] Sync error (will not overwrite conflicts): ${err.message}`);
+      }
+    },
+    { debounceMs },
+  );
+
+  console.log(`Watching ${watcher.watchedPaths.length} path(s) (debounce=${debounceMs}ms). Press Ctrl+C to stop.`);
+  const shutdown = () => {
+    watcher.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+async function cmdDaemon(sub, flags) {
+  const debounceMs = flags.debounce ? Number(flags.debounce) : 3000;
+  if (sub === "install") {
+    const res = installDaemon({ debounceMs });
+    console.log(`Installed LaunchAgent ${res.label} at ${res.plistPath} (loaded=${res.loaded}).`);
+    return;
+  }
+  if (sub === "uninstall") {
+    const res = uninstallDaemon();
+    console.log(res.removed ? `Removed LaunchAgent at ${res.plistPath}.` : `LaunchAgent not installed (${res.plistPath}).`);
+    return;
+  }
+  if (sub === "status") {
+    const st = getDaemonStatus();
+    console.log(`Daemon ${st.label}: ${st.installed ? "installed" : "not installed"} (${st.plistPath})`);
+    return;
+  }
+  throw new Error("Usage: oav daemon <install|uninstall|status> [--debounce 3000]");
+}
+
+async function cmdRules(sub, rest, flags) {
+  const masterPath = rest[0] || "master/AGENTS.md";
+  if (sub === "compile") {
+    const abs = expandHome(masterPath);
+    if (!fs.existsSync(abs)) throw new Error(`Master rules file not found: ${abs}`);
+    const src = fs.readFileSync(abs, "utf8");
+    if (flags.target) {
+      process.stdout.write(compileRulesForTarget(src, String(flags.target)));
+    } else {
+      const compiled = compileAllTargets(src, SUPPORTED_TARGETS);
+      for (const [target, content] of Object.entries(compiled)) {
+        console.log(`=== target: ${target} (${Buffer.byteLength(content, "utf8")} B) ===`);
+        process.stdout.write(content + "\n");
+      }
+    }
+    return;
+  }
+  if (sub === "sync") {
+    const res = syncCompiledRules(masterPath, { dryRun: Boolean(flags["dry-run"]) });
+    for (const t of res.targets) {
+      console.log(`  [${flags["dry-run"] ? "dry-run" : "synced"}] ${t.target} -> ${t.path} (${t.bytes} B)`);
+    }
+    return;
+  }
+  throw new Error("Usage: oav rules <compile|sync> [masterPath] [--target <name>] [--dry-run]");
+}
+
+async function cmdCapture(flags) {
+  let filePath = flags.file ? expandHome(String(flags.file)) : null;
+  let agent = typeof flags.agent === "string" ? flags.agent : "";
+  if (!filePath) {
+    const latest = findLatestTranscript();
+    if (!latest) throw new Error("No local session transcript found. Pass --file <path>.");
+    filePath = latest.path;
+    agent = agent || latest.agent;
+  }
+  const raw = fs.readFileSync(filePath, "utf8");
+  const parsed = parseSessionTranscript(raw, {
+    agent: agent || "local-session",
+    title: typeof flags.title === "string" ? flags.title : undefined,
+  });
+
+  if (flags["dry-run"]) {
+    process.stdout.write(parsed.content);
+    return;
+  }
+
+  const cfg = loadConfig();
+  const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  const slug = String(flags.slug || `capture-${stamp}`);
+  const saved = await apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}`, {
+    method: "PUT",
+    body: JSON.stringify({
+      title: parsed.title,
+      summary: parsed.summary,
+      project: typeof flags.project === "string" ? flags.project : "",
+      sourceAgent: agent || "capture",
+      content: parsed.content,
+    }),
+  });
+  console.log(
+    `Captured session to context '${slug}' (v${saved.context.version}, ${parsed.messageCount} msgs, ${parsed.redactedCount} secret(s) redacted).`,
+  );
+}
+
+async function cmdHistory(rest) {
+  const [kind, slug] = rest;
+  if (!kind || !slug) throw new Error("Usage: oav history <kind> <slug>");
+  const cfg = loadConfig();
+  const { versions } = await apiRequest(
+    cfg,
+    `/api/versions/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}`,
+  );
+  if (!versions?.length) {
+    console.log(`No version history found for ${kind}/${slug}.`);
+    return;
+  }
+  for (const v of versions) {
+    console.log(
+      `v${v.version}\t${v.createdAt}\t${v.sizeBytes} B\t${String(v.sha256 || "").slice(0, 12)}\t${v.sourceDevice || "-"}`,
+    );
+  }
+}
+
+async function cmdRevert(rest) {
+  const [kind, slug, version] = rest;
+  if (!kind || !slug || !version) throw new Error("Usage: oav revert <kind> <slug> <version>");
+  const cfg = loadConfig();
+  const res = await apiRequest(
+    cfg,
+    `/api/versions/${encodeURIComponent(kind)}/${encodeURIComponent(slug)}/${encodeURIComponent(version)}/revert`,
+    { method: "POST" },
+  );
+  console.log(`Reverted ${kind}/${slug} from v${res.revertedFromVersion} -> v${res.item.version}.`);
+}
+
+async function cmdAudit(flags) {
+  const cfg = loadConfig();
+  const params = new URLSearchParams();
+  if (flags.limit) params.set("limit", String(flags.limit));
+  if (flags.action) params.set("action", String(flags.action));
+  if (flags.actor) params.set("actor", String(flags.actor));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const { logs } = await apiRequest(cfg, `/api/audit${qs}`);
+  for (const l of logs || []) {
+    console.log(`${l.createdAt}  [${l.actor}]  ${l.action}  ${l.resource}${l.detail ? `  ${l.detail}` : ""}`);
+  }
+}
+
+async function cmdToken(sub, rest, flags) {
+  const cfg = loadConfig();
+  if (sub === "create") {
+    const name = String(flags.name || rest[0] || "").trim();
+    const rawScopes = String(flags.scopes || "").trim();
+    const scopes = rawScopes
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!name || scopes.length === 0) {
+      throw new Error("Usage: oav token create --name <name> --scopes <read,write,webhook,project:slug,admin>");
+    }
+    const { token, rawToken } = await apiRequest(cfg, "/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name, scopes }),
+    });
+    console.log(`Created token ${token.id} (${token.name}) scopes=[${token.scopes.join(", ")}]`);
+    console.log(`Token (shown ONCE, save it now): ${rawToken}`);
+    return;
+  }
+  if (sub === "list") {
+    const { tokens } = await apiRequest(cfg, "/api/tokens");
+    for (const t of tokens || []) {
+      const state = t.revokedAt ? `revoked:${t.revokedAt.slice(0, 10)}` : "active";
+      console.log(`${t.id}\t${t.name}\t[${(t.scopes || []).join(",")}]\t${state}\tcreated=${t.createdAt.slice(0, 10)}`);
+    }
+    return;
+  }
+  if (sub === "revoke") {
+    const id = rest[0];
+    if (!id) throw new Error("Usage: oav token revoke <id>");
+    await apiRequest(cfg, `/api/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
+    console.log(`Revoked token ${id}.`);
+    return;
+  }
+  throw new Error("Usage: oav token <create|list|revoke> ...");
+}
+
 async function main() {
   const { positionals, flags } = parseFlags(process.argv.slice(2));
   const [cmd, sub, ...rest] = positionals;
@@ -1029,6 +1262,30 @@ async function main() {
       break;
     case "pull":
       await cmdPull(flags);
+      break;
+    case "watch":
+      await cmdWatch(flags);
+      break;
+    case "daemon":
+      await cmdDaemon(sub || "status", flags);
+      break;
+    case "rules":
+      await cmdRules(sub || "compile", rest, flags);
+      break;
+    case "capture":
+      await cmdCapture(flags);
+      break;
+    case "history":
+      await cmdHistory([sub, ...rest].filter(Boolean));
+      break;
+    case "revert":
+      await cmdRevert([sub, ...rest].filter(Boolean));
+      break;
+    case "audit":
+      await cmdAudit(flags);
+      break;
+    case "token":
+      await cmdToken(sub || "list", rest, flags);
       break;
     case "memory":
       await cmdMemory(sub || "list", rest, flags);
@@ -1051,8 +1308,16 @@ async function main() {
 Commands:
   oav init --url <worker-url> --token <api-key>   Configure vault connection
   oav status                                       Compare local skills/rules with cloud
-  oav push [--force] [--allow-secrets]             Upload changed local skills & rules
-  oav pull [--force] [--no-backup]                 Restore cloud skills & rules locally
+  oav push [--force] [--allow-secrets] [--e2ee]    Upload changed local skills & rules
+  oav pull [--force] [--no-backup] [--e2ee]        Restore cloud skills & rules locally
+  oav watch [--debounce 3000]                      Watch local rules/skills and auto-sync
+  oav daemon <install|uninstall|status>            Manage macOS LaunchAgent background sync
+  oav rules <compile|sync> [masterPath] [--target] Compile & distribute master/AGENTS.md
+  oav capture [--file <path>] [--slug <slug>]      Capture & redact local session transcript
+  oav history <kind> <slug>                        List version snapshots of a vault item
+  oav revert <kind> <slug> <version>               Roll back a vault item to a prior version
+  oav audit [--limit 50] [--action] [--actor]      View agent & API write audit log
+  oav token <create|list|revoke> [...]             Manage scoped API tokens
   oav memory add "<text>" [--category habit]       Save a habit or preference
   oav memory list [query]                          Search cloud memories
   oav task add "<title>" [--status done] [--notes] Log a task record

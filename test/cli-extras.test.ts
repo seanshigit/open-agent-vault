@@ -1,0 +1,230 @@
+import { execFileSync } from "node:child_process";
+import { webcrypto } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+// @ts-expect-error -- CLI modules are plain ESM JS
+import { E2EE_PREFIX, decryptContent, encryptContent, isEncryptedEnvelope, resolvePassphrase } from "../cli/e2ee.mjs";
+// @ts-expect-error -- CLI modules are plain ESM JS
+import { SUPPORTED_TARGETS, compileAllTargets, compileRulesForTarget, parseSessionTranscript, redactSecrets, syncCompiledRules } from "../cli/adapters.mjs";
+// @ts-expect-error -- CLI modules are plain ESM JS
+import { LAUNCH_AGENT_LABEL, createDebouncedSync, generateLaunchAgentPlist, getDaemonStatus, installDaemon, startVaultWatcher, uninstallDaemon } from "../cli/watch.mjs";
+
+describe("Client E2EE (cli/e2ee.mjs)", () => {
+  it("encrypts and decrypts UTF-8/4KB payloads with AES-256-GCM + PBKDF2 and interoperates with Web Crypto API", async () => {
+    const plaintext = `# Private Vault Note\n你好世界 🔐\n${"x".repeat(4096)}`;
+    const passphrase = "correct-horse-battery-staple";
+
+    const envelope = encryptContent(plaintext, passphrase);
+    expect(isEncryptedEnvelope(envelope)).toBe(true);
+    expect(envelope.startsWith(E2EE_PREFIX)).toBe(true);
+    // Ciphertext opacity check: plaintext must never leak
+    expect(envelope).not.toContain("Private Vault Note");
+    expect(envelope).not.toContain("xxxx");
+
+    // Node decrypt round-trip
+    expect(decryptContent(envelope, passphrase)).toBe(plaintext);
+
+    // Wrong passphrase & tampered ciphertext must throw
+    expect(() => decryptContent(envelope, "wrong-passphrase")).toThrow(/decryption failed/i);
+    const parsed = JSON.parse(Buffer.from(envelope.slice(E2EE_PREFIX.length), "base64").toString("utf8"));
+    const badCt = Buffer.from(parsed.ct, "base64");
+    badCt[0] = (badCt[0] ?? 0) ^ 0xff;
+    parsed.ct = badCt.toString("base64");
+    const tampered = `${E2EE_PREFIX}${Buffer.from(JSON.stringify(parsed), "utf8").toString("base64")}`;
+    expect(() => decryptContent(tampered, passphrase)).toThrow(/decryption failed/i);
+
+    // Cross-verify 100% Web Crypto API interoperability (as used by browser Web UI)
+    const origPayload = JSON.parse(Buffer.from(envelope.slice(E2EE_PREFIX.length), "base64").toString("utf8"));
+    const keyMat = await webcrypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(passphrase),
+      "PBKDF2",
+      false,
+      ["deriveKey"],
+    );
+    const aesKey = await webcrypto.subtle.deriveKey(
+      {
+        name: "PBKDF2",
+        salt: Buffer.from(origPayload.salt, "base64"),
+        iterations: origPayload.iter,
+        hash: "SHA-256",
+      },
+      keyMat,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"],
+    );
+    const webPlainBuf = await webcrypto.subtle.decrypt(
+      { name: "AES-GCM", iv: Buffer.from(origPayload.iv, "base64") },
+      aesKey,
+      Buffer.from(origPayload.ct, "base64"),
+    );
+    expect(new TextDecoder().decode(webPlainBuf)).toBe(plaintext);
+
+    // Passphrase resolution
+    expect(resolvePassphrase({ passphrase: "cli-pw" }, {})).toBe("cli-pw");
+    expect(resolvePassphrase({}, { OAV_E2EE_PASSPHRASE: "env-pw" })).toBe("env-pw");
+    expect(() => resolvePassphrase({}, {})).toThrow(/passphrase/i);
+  });
+});
+
+describe("Cross-Agent Rules Compiler & Session Capture (cli/adapters.mjs)", () => {
+  it("compiles master/AGENTS.md into codex, antigravity, claude, and cursor (.mdc frontmatter) and syncs files", () => {
+    const master = [
+      "# Shared Engineering Rules",
+      "Always write regression tests.",
+      "",
+      "<!-- target: codex -->",
+      "Use apply_patch for surgical edits.",
+      "<!-- /target -->",
+      "",
+      "<!-- target: antigravity, claude -->",
+      "Batch independent read calls in parallel.",
+      "<!-- /target -->",
+      "",
+      "<!-- target: cursor -->",
+      "Respect .cursorrules formatting.",
+      "<!-- /target -->",
+    ].join("\n");
+
+    const all = compileAllTargets(master, SUPPORTED_TARGETS) as Record<string, string>;
+    expect(all.codex).toContain("Always write regression tests.");
+    expect(all.codex).toContain("Use apply_patch");
+    expect(all.codex).not.toContain("Batch independent read calls");
+    expect(all.codex).not.toContain(".cursorrules");
+
+    expect(all.antigravity).toContain("Batch independent read calls");
+    expect(all.claude).toContain("Batch independent read calls");
+    expect(all.claude).not.toContain("Use apply_patch");
+
+    expect(all.cursor?.startsWith("---\n")).toBe(true);
+    expect(all.cursor).toContain("alwaysApply: true");
+    expect(all.cursor).toContain("Respect .cursorrules formatting.");
+    expect(() => compileRulesForTarget(master, "unknown-tool")).toThrow(/Unsupported/);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oav-rules-"));
+    try {
+      const masterPath = path.join(tmpDir, "master", "AGENTS.md");
+      fs.mkdirSync(path.dirname(masterPath), { recursive: true });
+      fs.writeFileSync(masterPath, master, "utf8");
+      const res = syncCompiledRules(masterPath, { homeDir: tmpDir, cwd: tmpDir });
+      expect(res.targets).toHaveLength(4);
+      expect(fs.readFileSync(path.join(tmpDir, ".codex/AGENTS.md"), "utf8")).toContain("Use apply_patch");
+      expect(fs.readFileSync(path.join(tmpDir, ".cursor/rules/open-agent-vault.mdc"), "utf8")).toContain(
+        "alwaysApply: true",
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses JSONL session transcripts read-only and redacts embedded secrets", () => {
+    const fakeKey = "sk-proj-1234567890abcdefghijklmnop";
+    const fakeGh = "ghp_1234567890abcdefghijklmno12345";
+    const jsonl = [
+      JSON.stringify({ role: "user", content: "Refactor cli/watch.mjs and add FTS5 search in src/db.ts" }),
+      JSON.stringify({
+        role: "assistant",
+        content: `Updated cli/watch.mjs. Never commit ${fakeKey} or ${fakeGh}. TODO: add daemon tests.`,
+      }),
+    ].join("\n");
+
+    const parsed = parseSessionTranscript(jsonl, { agent: "claude" });
+    expect(parsed.messageCount).toBe(2);
+    expect(parsed.redactedCount).toBe(2);
+    expect(parsed.files).toContain("cli/watch.mjs");
+    expect(parsed.files).toContain("src/db.ts");
+    expect(parsed.content).not.toContain(fakeKey);
+    expect(parsed.content).not.toContain(fakeGh);
+    expect(parsed.content).toContain("[REDACTED:OpenAI / Stripe Key]");
+    expect(parsed.content).toContain("[REDACTED:GitHub Token]");
+    expect(parsed.content).toContain("TODO: add daemon tests.");
+
+    const directRedact = redactSecrets(`token=${fakeGh}`);
+    expect(directRedact.count).toBe(1);
+    expect(directRedact.redacted).not.toContain(fakeGh);
+  });
+});
+
+describe("Debounced Watch & LaunchAgent Daemon (cli/watch.mjs) + Packaging", () => {
+  it("coalesces 15 rapid file edits into 1 sync flush (15->1) and watches real temp file changes", async () => {
+    const batches: string[][] = [];
+    const queue = createDebouncedSync(
+      async (files: string[]) => {
+        batches.push(files);
+      },
+      { debounceMs: 40 },
+    );
+
+    for (let i = 0; i < 15; i += 1) {
+      queue.enqueue(`/tmp/rule-${i % 3}.md`);
+    }
+    await new Promise((r) => setTimeout(r, 90));
+
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(3);
+    const stats = queue.getStats();
+    expect(stats.eventsReceived).toBe(15);
+    expect(stats.flushes).toBe(1);
+    queue.stop();
+
+    // Real fs.watch smoke test on temp dir
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oav-watch-"));
+    try {
+      const seen: string[][] = [];
+      const watcher = startVaultWatcher(
+        [tmpDir],
+        async (changed: string[]) => {
+          seen.push(changed);
+        },
+        { debounceMs: 40 },
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      fs.writeFileSync(path.join(tmpDir, "AGENTS.md"), "# hello\n", "utf8");
+      const deadline = Date.now() + 800;
+      while (seen.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      watcher.close();
+      expect(seen.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("generates valid macOS LaunchAgent plist, manages install/status/uninstall, and verifies npm packaging", () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "oav-daemon-"));
+    try {
+      expect(getDaemonStatus({ homeDir: tmpHome }).installed).toBe(false);
+      const plist = generateLaunchAgentPlist({ homeDir: tmpHome, debounceMs: 2500 });
+      expect(plist).toContain(LAUNCH_AGENT_LABEL);
+      expect(plist).toContain("<string>2500</string>");
+      expect(plist).toContain("<key>RunAtLoad</key>");
+
+      const inst = installDaemon({ homeDir: tmpHome, debounceMs: 2500, skipLaunchctl: true });
+      expect(fs.existsSync(inst.plistPath)).toBe(true);
+      expect(getDaemonStatus({ homeDir: tmpHome }).installed).toBe(true);
+
+      const uninst = uninstallDaemon({ homeDir: tmpHome, skipLaunchctl: true });
+      expect(uninst.removed).toBe(true);
+      expect(getDaemonStatus({ homeDir: tmpHome }).installed).toBe(false);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+
+    // Verify package.json npm readiness & CLI help output
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8"));
+    expect(pkg.bin.oav).toBe("./cli/index.mjs");
+    expect(pkg.bin["open-agent-vault"]).toBe("./cli/index.mjs");
+    expect(pkg.files).toEqual(expect.arrayContaining(["cli/", "README.md", "LICENSE"]));
+    expect(pkg.engines?.node).toBe(">=18");
+    expect(Object.keys(pkg.dependencies || {})).toEqual(["hono"]);
+
+    const help = execFileSync(process.execPath, [path.resolve("cli/index.mjs")], { encoding: "utf8" });
+    for (const cmd of ["watch", "daemon", "rules", "capture", "history", "revert", "audit", "token", "--e2ee"]) {
+      expect(help).toContain(cmd);
+    }
+  });
+});
