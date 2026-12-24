@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error -- CLI module is plain ESM JS
-import { resolveAllowedPullTarget } from "../cli/index.mjs";
+import { resolveAllowedProjectTarget, resolveAllowedPullTarget, scanLocalProject } from "../cli/index.mjs";
 import { createApp } from "../src/index";
 import { scanForSecrets } from "../src/redaction";
 
@@ -18,6 +18,8 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
     memories: new Map<string, Record<string, unknown>>(),
     tasks: new Map<string, Record<string, unknown>>(),
     sync_events: [] as Array<Record<string, unknown>>,
+    projects: new Map<string, Record<string, unknown>>(),
+    project_files: new Map<string, Record<string, unknown>>(),
   };
   let batchCalls = 0;
   let failNextBatch = false;
@@ -85,6 +87,24 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
           if (normalized.startsWith("SELECT * FROM tasks WHERE id = ?")) {
             return (tables.tasks.get(String(args[0])) ?? null) as T | null;
           }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM projects WHERE slug = ?")) {
+            return (tables.projects.get(String(args[0])) ?? null) as T | null;
+          }
+          if (normalized.startsWith("SELECT COUNT(*) as file_count")) {
+            const slug = String(args[0]);
+            let file_count = 0;
+            let total_bytes = 0;
+            for (const row of tables.project_files.values()) {
+              if (row.project_slug === slug) {
+                file_count += 1;
+                total_bytes += Number(row.size_bytes ?? 0);
+              }
+            }
+            return { file_count, total_bytes } as T;
+          }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM project_files WHERE project_slug = ? AND rel_path = ?")) {
+            return (tables.project_files.get(`${args[0]}:${args[1]}`) ?? null) as T | null;
+          }
           return null;
         },
         async all<T>() {
@@ -108,6 +128,53 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
           }
           if (normalized.startsWith("SELECT COUNT(*) as count FROM tasks")) {
             return { results: [{ count: tables.tasks.size }] as T[] };
+          }
+          if (normalized.startsWith("SELECT COUNT(*) as count FROM projects")) {
+            return { results: [{ count: tables.projects.size }] as T[] };
+          }
+          if (normalized.startsWith("SELECT * FROM projects")) {
+            let rows = Array.from(tables.projects.values());
+            if (normalized.includes("LIKE ?")) {
+              const needle = String(args[0]).replace(/%/g, "").toLowerCase();
+              rows = rows.filter(
+                (r) =>
+                  String(r.slug).toLowerCase().includes(needle) ||
+                  String(r.name).toLowerCase().includes(needle) ||
+                  String(r.description).toLowerCase().includes(needle),
+              );
+            }
+            return { results: rows as T[] };
+          }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM project_files WHERE project_slug = ? AND rel_path = ?")) {
+            const row = tables.project_files.get(`${args[0]}:${args[1]}`);
+            return { results: (row ? [row] : []) as T[] };
+          }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM project_files")) {
+            let rows = Array.from(tables.project_files.values());
+            let idx = 0;
+            if (normalized.includes("project_slug = ?")) {
+              const slug = String(args[idx++]);
+              rows = rows.filter((r) => r.project_slug === slug);
+            }
+            if (normalized.includes("LIKE ?")) {
+              const needle = String(args[idx]).replace(/%/g, "").toLowerCase();
+              rows = rows.filter(
+                (r) =>
+                  String(r.rel_path).toLowerCase().includes(needle) ||
+                  String(r.symbols).toLowerCase().includes(needle) ||
+                  String(r.preview).toLowerCase().includes(needle) ||
+                  String(r.language).toLowerCase().includes(needle),
+              );
+            }
+            const omitsPreview = !normalized.startsWith("SELECT *") && !normalized.includes("preview");
+            if (omitsPreview) {
+              rows = rows.map((r) => {
+                const copy = { ...r };
+                delete copy.preview;
+                return copy;
+              });
+            }
+            return { results: rows as T[] };
           }
           if (normalized.startsWith("SELECT") && normalized.includes("FROM vault_items")) {
             let rows = Array.from(tables.vault_items.values());
@@ -202,6 +269,49 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
             const [id, device, action, summary, created_at] = args;
             tables.sync_events.push({ id, device, action, summary, created_at });
             return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("INSERT INTO projects")) {
+            const [slug, name, description, root_path, tags, source_device, updated_at, created_at] = args;
+            tables.projects.set(String(slug), {
+              slug, name, description, root_path, tags, file_count: 0, total_bytes: 0, source_device, updated_at, created_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("UPDATE projects")) {
+            const [name, description, root_path, tags, file_count, total_bytes, source_device, updated_at, slug] = args;
+            const prev = tables.projects.get(String(slug));
+            if (prev) {
+              tables.projects.set(String(slug), {
+                ...prev, name, description, root_path, tags, file_count, total_bytes, source_device, updated_at,
+              });
+            }
+            return { meta: { changes: prev ? 1 : 0 } };
+          }
+          if (normalized.startsWith("DELETE FROM projects WHERE slug = ?")) {
+            const deleted = tables.projects.delete(String(args[0]));
+            return { meta: { changes: deleted ? 1 : 0 } };
+          }
+          if (normalized.startsWith("INSERT INTO project_files")) {
+            const [project_slug, rel_path, language, sha256, size_bytes, r2_key, symbols, preview, updated_at] = args;
+            tables.project_files.set(`${project_slug}:${rel_path}`, {
+              project_slug, rel_path, language, sha256, size_bytes, r2_key, symbols, preview, updated_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("DELETE FROM project_files WHERE project_slug = ? AND rel_path = ?")) {
+            const deleted = tables.project_files.delete(`${args[0]}:${args[1]}`);
+            return { meta: { changes: deleted ? 1 : 0 } };
+          }
+          if (normalized.startsWith("DELETE FROM project_files WHERE project_slug = ?")) {
+            const slug = String(args[0]);
+            let changes = 0;
+            for (const [k, row] of tables.project_files.entries()) {
+              if (row.project_slug === slug) {
+                tables.project_files.delete(k);
+                changes += 1;
+              }
+            }
+            return { meta: { changes } };
           }
           return { meta: { changes: 0 } };
         },
@@ -806,5 +916,192 @@ describe("Open Agent Vault Worker", () => {
       env,
     );
     expect(missingBlob.status).toBe(502);
+  });
+
+  it("supports project cloud storage, symbol indexing, direct recall (REST + MCP), security guards, and CLI ignore/containment", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    // 1. Sync a project with clean files + a secret-bearing file
+    const syncRes = await app.request(
+      "/api/projects/demo-app/sync",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          name: "Demo App",
+          description: "Test cloud project",
+          files: [
+            {
+              relPath: "src/billing.ts",
+              content: "export function calculateQuantumSettlement(amount: number) { return amount * 2; }\n",
+            },
+            {
+              relPath: "README.md",
+              content: "# Demo App\nCloud indexed repository.\n",
+            },
+            {
+              relPath: "src/leak.ts",
+              content: "const k = 'sk-proj-1234567890abcdefghijklmnop';\n",
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(syncRes.status).toBe(200);
+    expect(await syncRes.json()).toMatchObject({
+      uploaded: 2,
+      unchanged: 0,
+      deleted: 0,
+      blocked: [{ relPath: "src/leak.ts" }],
+      project: { slug: "demo-app", fileCount: 2 },
+    });
+
+    // Summary includes projects count
+    const summaryRes = await app.request("/api/summary", { headers: auth }, env);
+    expect(await summaryRes.json()).toMatchObject({ counts: { projects: 1 } });
+
+    // 2. Symbol search + direct file recall via REST
+    const searchRes = await app.request(
+      "/api/projects/search?q=calculateQuantumSettlement",
+      { headers: auth },
+      env,
+    );
+    expect(searchRes.status).toBe(200);
+    expect(await searchRes.json()).toMatchObject({
+      files: [{ projectSlug: "demo-app", relPath: "src/billing.ts" }],
+    });
+
+    const fileRes = await app.request(
+      "/api/projects/demo-app/file?path=src%2Fbilling.ts",
+      { headers: auth },
+      env,
+    );
+    expect(fileRes.status).toBe(200);
+    expect(await fileRes.json()).toMatchObject({
+      file: {
+        relPath: "src/billing.ts",
+        content: expect.stringContaining("calculateQuantumSettlement"),
+      },
+    });
+
+    // 3. MCP tools (10 total: 7 original + 3 project tools)
+    const toolsRes = await app.request(
+      "/mcp",
+      { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 30, method: "tools/list" }) },
+      env,
+    );
+    const toolsData = (await toolsRes.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(toolsData.result.tools).toHaveLength(10);
+
+    const mcpSearch = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 31,
+          method: "tools/call",
+          params: { name: "project_search", arguments: { query: "calculateQuantumSettlement" } },
+        }),
+      },
+      env,
+    );
+    const mcpSearchBody = (await mcpSearch.json()) as { result: { content: Array<{ text: string }> } };
+    expect(mcpSearchBody.result.content[0]?.text).toContain("src/billing.ts");
+
+    const mcpGet = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 32,
+          method: "tools/call",
+          params: { name: "project_get_file", arguments: { project: "demo-app", path: "src/billing.ts" } },
+        }),
+      },
+      env,
+    );
+    const mcpGetBody = (await mcpGet.json()) as { result: { content: Array<{ text: string }> } };
+    expect(mcpGetBody.result.content[0]?.text).toContain("return amount * 2");
+
+    // 4. Security: invalid slug / relPath rejected (400), missing R2 blob returns 502, dashboard stays XSS-safe
+    const badSlug = await app.request(
+      "/api/projects/bad%20slug!/sync",
+      { method: "POST", headers: auth, body: JSON.stringify({ files: [] }) },
+      env,
+    );
+    expect(badSlug.status).toBe(400);
+
+    const badRel = await app.request(
+      "/api/projects/demo-app/sync",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ files: [{ relPath: "../escape.ts", content: "x" }] }),
+      },
+      env,
+    );
+    expect(badRel.status).toBe(400);
+
+    env._r2Store.delete("projects/demo-app/README.md");
+    const missingBlob = await app.request(
+      "/api/projects/demo-app/file?path=README.md",
+      { headers: auth },
+      env,
+    );
+    expect(missingBlob.status).toBe(502);
+
+    const html = await (await app.request("/", {}, env)).text();
+    expect(html).not.toContain("onclick=");
+    expect(html).toContain('data-tab="projects"');
+
+    // 5. Incremental prune + delete
+    const pruneRes = await app.request(
+      "/api/projects/demo-app/sync",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ files: [], deletePaths: ["README.md"] }),
+      },
+      env,
+    );
+    expect(await pruneRes.json()).toMatchObject({ deleted: 1, project: { fileCount: 1 } });
+
+    const delRes = await app.request("/api/projects/demo-app", { method: "DELETE", headers: auth }, env);
+    expect(delRes.status).toBe(200);
+
+    // 6. CLI ignore/binary filter + project pull containment & symlink protection
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oav-proj-test-"));
+    const repoDir = path.join(tmpRoot, "repo");
+    const outsideDir = path.join(tmpRoot, "outside");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "node_modules", "pkg"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, ".git", "config"), "[core]\n");
+    fs.writeFileSync(path.join(repoDir, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    fs.writeFileSync(path.join(repoDir, ".env"), "SECRET=123\n");
+    fs.writeFileSync(path.join(repoDir, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    fs.writeFileSync(path.join(repoDir, "src", "app.ts"), "export const ok = true;\n");
+    fs.symlinkSync(outsideDir, path.join(repoDir, "escape-link"));
+    fs.symlinkSync(path.join(tmpRoot, "nonexistent"), path.join(repoDir, "dangling-link"));
+
+    try {
+      const scanned = scanLocalProject(repoDir) as Array<{ relPath: string }>;
+      expect(scanned.map((f) => f.relPath)).toEqual(["src/app.ts"]);
+
+      expect(resolveAllowedProjectTarget(repoDir, "src/app.ts")).toBeTruthy();
+      expect(resolveAllowedProjectTarget(repoDir, "../outside/pwn.ts")).toBeNull();
+      expect(resolveAllowedProjectTarget(repoDir, "/etc/passwd")).toBeNull();
+      expect(resolveAllowedProjectTarget(repoDir, "escape-link/pwn.ts")).toBeNull();
+      expect(resolveAllowedProjectTarget(repoDir, "dangling-link/pwn.ts")).toBeNull();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

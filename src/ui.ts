@@ -168,6 +168,7 @@ export function renderDashboardHtml(vaultName: string): string {
 
       <div class="tabs">
         <button class="tab active" data-tab="items">Skills / Rules / Knowledge</button>
+        <button class="tab" data-tab="projects">Projects</button>
         <button class="tab" data-tab="memories">Memories & Habits</button>
         <button class="tab" data-tab="tasks">Tasks</button>
         <button class="tab" data-tab="connect">MCP & CLI Setup</button>
@@ -203,6 +204,24 @@ export function renderDashboardHtml(vaultName: string): string {
           </div>
         </div>
         <div id="itemsList"></div>
+      </div>
+
+      <div id="tab-projects" class="hidden">
+        <div class="card">
+          <div class="row">
+            <input id="projSearchQuery" placeholder="Search indexed symbols, paths, or code..." style="flex:1;min-width:220px" />
+            <button id="projSearchBtn" class="secondary">Search Index</button>
+          </div>
+          <div id="projSearchResults" style="margin-top:12px"></div>
+        </div>
+        <div id="projFileViewer" class="card hidden">
+          <div class="item-head" style="margin-bottom:8px">
+            <strong id="projFileTitle"></strong>
+            <button id="closeProjFileBtn" class="secondary">Close</button>
+          </div>
+          <pre id="projFileContent"></pre>
+        </div>
+        <div id="projectsList"></div>
       </div>
 
       <div id="tab-memories" class="hidden">
@@ -288,11 +307,12 @@ export function renderDashboardHtml(vaultName: string): string {
         ["Skills", c.skills],
         ["Rules", c.rules],
         ["Knowledge", c.knowledge],
+        ["Projects", c.projects ?? 0],
         ["Memories", c.memories],
         ["Tasks", c.tasks],
       ].map(([l, n]) => '<div class="stat"><div class="label">' + l + '</div><div class="num">' + n + '</div></div>').join("");
 
-      await Promise.all([loadItems(), loadMemories(), loadTasks()]);
+      await Promise.all([loadItems(), loadProjects(), loadMemories(), loadTasks()]);
 
       const origin = location.origin;
       $("mcpSnippet").textContent = JSON.stringify({
@@ -385,15 +405,78 @@ export function renderDashboardHtml(vaultName: string): string {
       await loadAll();
     }
 
+    async function loadProjects() {
+      const { projects } = await api("/api/projects");
+      $("projectsList").innerHTML = projects.length ? projects.map((p) =>
+        '<div class="item">' +
+          '<div class="item-head">' +
+            '<div><span class="pill">project</span><strong>' + esc(p.slug) + '</strong>' +
+            (p.description ? ' <span class="meta">— ' + esc(p.description) + '</span>' : '') + '</div>' +
+            '<div class="row">' +
+              '<span class="meta">' + p.fileCount + ' files · ' + Math.round(p.totalBytes / 1024) + ' KB · ' + esc(p.updatedAt.slice(0,16)) + '</span>' +
+              '<button class="secondary" data-action="view-proj" data-project="' + esc(p.slug) + '">Files</button>' +
+              '<button class="danger" data-action="del-proj" data-project="' + esc(p.slug) + '">Delete</button>' +
+            '</div>' +
+          '</div>' +
+          '<div id="proj-files-' + esc(p.slug) + '" class="hidden" style="margin-top:8px"></div>' +
+        '</div>'
+      ).join("") : '<div class="card" style="color:var(--muted)">No cloud projects yet. Run <code>oav project push .</code> in a local repo.</div>';
+    }
+
+    async function viewProjectFiles(slug) {
+      const box = document.getElementById("proj-files-" + slug);
+      if (!box) return;
+      if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
+      const { files } = await api("/api/projects/" + encodeURIComponent(slug) + "?compact=1");
+      box.innerHTML = files.map((f) =>
+        '<div class="row" style="justify-content:space-between;padding:4px 0;border-top:1px solid var(--border)">' +
+          '<span class="meta">' + esc(f.relPath) + (f.symbols ? ' · ' + esc(f.symbols.slice(0, 80)) : '') + '</span>' +
+          '<button class="secondary" data-action="view-proj-file" data-project="' + esc(slug) + '" data-path="' + esc(f.relPath) + '">Open</button>' +
+        '</div>'
+      ).join("") || '<span class="meta">Empty project</span>';
+      box.classList.remove("hidden");
+    }
+
+    async function viewProjectFile(slug, relPath) {
+      const { file } = await api("/api/projects/" + encodeURIComponent(slug) + "/file?path=" + encodeURIComponent(relPath));
+      $("projFileTitle").textContent = slug + "/" + relPath + " (" + file.language + ")";
+      $("projFileContent").textContent = file.content || "";
+      $("projFileViewer").classList.remove("hidden");
+      $("projFileViewer").scrollIntoView({ behavior: "smooth" });
+    }
+
+    async function delProject(slug) {
+      if (!confirm("Delete project " + slug + " and all its cloud files?")) return;
+      await api("/api/projects/" + encodeURIComponent(slug), { method: "DELETE" });
+      toast("Deleted project " + slug);
+      await loadAll();
+    }
+
+    async function searchProjects() {
+      const q = $("projSearchQuery").value.trim();
+      if (!q) { $("projSearchResults").innerHTML = ""; return; }
+      const { files } = await api("/api/projects/search?q=" + encodeURIComponent(q));
+      $("projSearchResults").innerHTML = files.length ? files.map((f) =>
+        '<div class="item" style="margin-bottom:6px"><div class="item-head">' +
+          '<div><span class="pill">' + esc(f.projectSlug) + '</span><strong>' + esc(f.relPath) + '</strong>' +
+          (f.symbols ? ' <span class="meta">' + esc(f.symbols.slice(0, 80)) + '</span>' : '') + '</div>' +
+          '<button class="secondary" data-action="view-proj-file" data-project="' + esc(f.projectSlug) + '" data-path="' + esc(f.relPath) + '">Open</button>' +
+        '</div></div>'
+      ).join("") : '<div class="meta">No matching indexed files.</div>';
+    }
+
     $("app").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-action]");
       if (!btn) return;
-      const { action, kind, slug, id } = btn.dataset;
+      const { action, kind, slug, id, project, path } = btn.dataset;
       const run =
         action === "view-item" ? viewItem(kind, slug) :
         action === "del-item" ? delItem(kind, slug) :
         action === "del-mem" ? delMem(id) :
-        action === "del-task" ? delTask(id) : null;
+        action === "del-task" ? delTask(id) :
+        action === "view-proj" ? viewProjectFiles(project) :
+        action === "del-proj" ? delProject(project) :
+        action === "view-proj-file" ? viewProjectFile(project, path) : null;
       if (run) run.catch((err) => toast(err.message));
     });
 
@@ -418,6 +501,8 @@ export function renderDashboardHtml(vaultName: string): string {
     $("logoutBtn").onclick = () => { localStorage.removeItem(TOKEN_KEY); location.reload(); };
     $("itemSearchBtn").onclick = loadItems;
     $("itemKindFilter").onchange = loadItems;
+    $("projSearchBtn").onclick = () => searchProjects().catch((err) => toast(err.message));
+    $("closeProjFileBtn").onclick = () => $("projFileViewer").classList.add("hidden");
     $("toggleNewItemBtn").onclick = () => $("newItemForm").classList.toggle("hidden");
 
     $("saveItemBtn").onclick = async () => {
@@ -477,7 +562,7 @@ export function renderDashboardHtml(vaultName: string): string {
         document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         const name = btn.dataset.tab;
-        ["items", "memories", "tasks", "connect"].forEach((t) => {
+        ["items", "projects", "memories", "tasks", "connect"].forEach((t) => {
           $("tab-" + t).classList.toggle("hidden", t !== name);
         });
       };

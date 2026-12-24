@@ -225,6 +225,77 @@ async function cmdInit(flags) {
 
 const PUSH_CHUNK_SIZE = 20;
 const PULL_CHUNK_SIZE = 25;
+const PROJECT_MAX_FILE_BYTES = 256 * 1024;
+const PROJECT_IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  ".wrangler",
+  ".next",
+  ".turbo",
+  "__pycache__",
+  ".venv",
+]);
+const PROJECT_IGNORED_FILES = new Set([
+  ".env",
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  ".DS_Store",
+]);
+
+function isIgnoredProjectFile(name) {
+  return PROJECT_IGNORED_FILES.has(name) || name.startsWith(".env.");
+}
+
+export function resolveAllowedProjectTarget(targetDir, relPath) {
+  if (
+    typeof relPath !== "string" ||
+    !relPath ||
+    relPath.startsWith("/") ||
+    relPath.includes("\\") ||
+    relPath.includes("\0") ||
+    relPath.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+  ) {
+    return null;
+  }
+  const rootReal = resolveCanonicalPath(path.resolve(targetDir));
+  if (!rootReal) return null;
+  const candidateReal = resolveCanonicalPath(path.join(rootReal, ...relPath.split("/")));
+  if (!candidateReal) return null;
+  const rel = path.relative(rootReal, candidateReal);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return candidateReal;
+}
+
+export function scanLocalProject(rootDir) {
+  const absRoot = path.resolve(rootDir);
+  const files = [];
+
+  function walk(dir, relPrefix) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (PROJECT_IGNORED_DIRS.has(entry.name)) continue;
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        if (isIgnoredProjectFile(entry.name)) continue;
+        const stat = fs.statSync(full);
+        if (stat.size > PROJECT_MAX_FILE_BYTES) continue;
+        const buf = fs.readFileSync(full);
+        if (buf.includes(0)) continue; // skip binary files containing null bytes
+        const content = buf.toString("utf8");
+        files.push({ relPath: rel, content, sha256: sha256(content) });
+      }
+    }
+  }
+
+  walk(absRoot, "");
+  return files;
+}
 
 function chunkArray(items, size) {
   const chunks = [];
@@ -476,6 +547,147 @@ async function cmdTask(sub, rest, flags) {
   }
 }
 
+async function cmdProject(sub, rest, flags) {
+  const cfg = loadConfig();
+
+  if (sub === "push") {
+    const dir = path.resolve(rest[0] || ".");
+    const slug = String(flags.slug || path.basename(dir)).replace(/[^a-zA-Z0-9._-]/g, "-");
+    const localFiles = scanLocalProject(dir);
+    let remoteFiles = [];
+    try {
+      const existing = await apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}?compact=1`);
+      remoteFiles = existing.files || [];
+    } catch (err) {
+      if (!String(err.message).startsWith("404")) throw err;
+    }
+
+    const remoteSha = new Map(remoteFiles.map((f) => [f.relPath, f.sha256]));
+    const localPaths = new Set(localFiles.map((f) => f.relPath));
+    const changed = localFiles.filter((f) => remoteSha.get(f.relPath) !== f.sha256);
+    const deletePaths = remoteFiles.map((f) => f.relPath).filter((p) => !localPaths.has(p));
+
+    const res = await apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}/sync`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: flags.name || slug,
+        description: flags.description || "",
+        rootPath: dir,
+        device: cfg.device || os.hostname(),
+        allowSecrets: Boolean(flags["allow-secrets"]),
+        files: changed.map(({ relPath, content }) => ({ relPath, content })),
+        deletePaths,
+      }),
+    });
+
+    console.log(
+      `Project '${slug}' synced: ${res.uploaded} uploaded, ${localFiles.length - changed.length + res.unchanged} unchanged, ${res.deleted} deleted (total ${res.project.fileCount} files).`,
+    );
+    if (res.blocked?.length) {
+      console.warn(`Blocked ${res.blocked.length} file(s) containing secret patterns:`);
+      for (const b of res.blocked) {
+        console.warn(`  - ${b.relPath}: ${b.secrets.map((s) => `${s.rule}@L${s.line}`).join(", ")}`);
+      }
+    }
+    return;
+  }
+
+  if (sub === "list") {
+    const q = rest.join(" ").trim();
+    const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+    const { projects } = await apiRequest(cfg, `/api/projects${qs}`);
+    for (const p of projects) {
+      console.log(`${p.slug} (${p.fileCount} files, ${Math.round(p.totalBytes / 1024)} KB) — ${p.updatedAt.slice(0, 16)}`);
+    }
+    return;
+  }
+
+  if (sub === "search") {
+    const q = rest.join(" ").trim();
+    if (!q) throw new Error('Usage: oav project search "<query>" [--project <slug>]');
+    const params = new URLSearchParams({ q });
+    if (flags.project) params.set("project", String(flags.project));
+    const { files } = await apiRequest(cfg, `/api/projects/search?${params.toString()}`);
+    for (const f of files) {
+      console.log(`${f.projectSlug}/${f.relPath}${f.symbols ? `  [${f.symbols.slice(0, 70)}]` : ""}`);
+    }
+    return;
+  }
+
+  if (sub === "get") {
+    const [slug, relPath] = rest;
+    if (!slug || !relPath) throw new Error("Usage: oav project get <slug> <relPath>");
+    const { file } = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(slug)}/file?path=${encodeURIComponent(relPath)}`,
+    );
+    process.stdout.write(file.content);
+    return;
+  }
+
+  if (sub === "pull") {
+    const [slug, targetArg] = rest;
+    if (!slug) throw new Error("Usage: oav project pull <slug> [targetDir] [--force]");
+    const targetDir = path.resolve(targetArg || slug);
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const { files } = await apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}?compact=1`);
+    const toFetch = [];
+    let skipped = 0;
+    let conflicts = 0;
+    let blocked = 0;
+
+    for (const f of files) {
+      const abs = resolveAllowedProjectTarget(targetDir, f.relPath);
+      if (!abs) {
+        blocked += 1;
+        console.warn(`  [blocked] Refusing unsafe project path: ${f.relPath}`);
+        continue;
+      }
+      if (fs.existsSync(abs)) {
+        const localSha = sha256(fs.readFileSync(abs, "utf8"));
+        if (localSha === f.sha256) {
+          skipped += 1;
+          continue;
+        }
+        if (!flags.force) {
+          conflicts += 1;
+          console.error(`  [conflict] Local file differs at ${f.relPath}. Use --force to overwrite.`);
+          continue;
+        }
+      }
+      toFetch.push({ relPath: f.relPath, abs });
+    }
+
+    let written = 0;
+    if (toFetch.length > 0) {
+      const { items } = await apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}/pull`, {
+        method: "POST",
+        body: JSON.stringify({ paths: toFetch.map((e) => e.relPath) }),
+      });
+      const fetchedMap = new Map(items.map((it) => [it.relPath, it.content]));
+      for (const entry of toFetch) {
+        const content = fetchedMap.get(entry.relPath);
+        if (content === undefined) {
+          skipped += 1;
+          continue;
+        }
+        fs.mkdirSync(path.dirname(entry.abs), { recursive: true });
+        fs.writeFileSync(entry.abs, content, "utf8");
+        written += 1;
+      }
+    }
+
+    console.log(
+      `Project '${slug}' pull complete: ${written} written, ${skipped} skipped${conflicts ? `, ${conflicts} conflict(s)` : ""}${blocked ? `, ${blocked} blocked` : ""}.`,
+    );
+    if (conflicts > 0) process.exit(1);
+    return;
+  }
+
+  throw new Error("Usage: oav project <push|list|search|get|pull> ...");
+}
+
 async function main() {
   const { positionals, flags } = parseFlags(process.argv.slice(2));
   const [cmd, sub, ...rest] = positionals;
@@ -499,6 +711,9 @@ async function main() {
     case "task":
       await cmdTask(sub || "list", rest, flags);
       break;
+    case "project":
+      await cmdProject(sub || "list", rest, flags);
+      break;
     default:
       console.log(`Open Agent Vault CLI (oav)
 
@@ -510,7 +725,12 @@ Commands:
   oav memory add "<text>" [--category habit]       Save a habit or preference
   oav memory list [query]                          Search cloud memories
   oav task add "<title>" [--status done] [--notes] Log a task record
-  oav task list                                    List cloud tasks`);
+  oav task list                                    List cloud tasks
+  oav project push [dir] [--slug <name>]           Upload & index a local project to cloud
+  oav project list [query]                         List cloud-archived projects
+  oav project search "<query>" [--project <slug>]  Search indexed symbols & files
+  oav project get <slug> <relPath>                 Directly recall a cloud project file
+  oav project pull <slug> [targetDir] [--force]    Restore a cloud project locally`);
   }
 }
 

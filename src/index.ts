@@ -28,6 +28,15 @@ import {
   type VaultItemKind,
 } from "./db";
 import { handleMcpRequest } from "./mcp";
+import {
+  deleteProject,
+  getProject,
+  getProjectFile,
+  listProjects,
+  pullProjectFiles,
+  searchProjectFiles,
+  syncProjectFiles,
+} from "./projects";
 import { VaultSecretError, assertNoSecrets, scanForSecrets } from "./redaction";
 import { renderDashboardHtml } from "./ui";
 
@@ -333,6 +342,85 @@ export function createApp() {
 
   app.delete("/api/tasks/:id", async (c) => {
     const deleted = await deleteTask(c.env as VaultEnv, c.req.param("id"));
+    if (!deleted) return c.json({ error: "Not found" }, 404);
+    return c.json({ deleted: true });
+  });
+
+  app.get("/api/projects", async (c) => {
+    const projects = await listProjects(c.env as VaultEnv, {
+      query: c.req.query("q"),
+      limit: Number(c.req.query("limit") || 100),
+    });
+    return c.json({ projects });
+  });
+
+  app.get("/api/projects/search", async (c) => {
+    const q = c.req.query("q") ?? "";
+    const files = await searchProjectFiles(c.env as VaultEnv, {
+      query: q,
+      project: c.req.query("project"),
+      limit: Number(c.req.query("limit") || 30),
+    });
+    return c.json({ files });
+  });
+
+  app.get("/api/projects/:slug/file", async (c) => {
+    const relPath = c.req.query("path");
+    if (!relPath) return c.json({ error: "path query parameter is required" }, 400);
+    const file = await getProjectFile(c.env as VaultEnv, c.req.param("slug"), relPath);
+    if (!file) return c.json({ error: "Not found" }, 404);
+    return c.json({ file });
+  });
+
+  app.post("/api/projects/:slug/sync", async (c) => {
+    const body = await c.req.json<{
+      name?: string;
+      description?: string;
+      rootPath?: string;
+      tags?: string[];
+      device?: string;
+      allowSecrets?: boolean;
+      files?: Array<{ relPath: string; content: string }>;
+      deletePaths?: string[];
+    }>();
+
+    if (!Array.isArray(body.files)) {
+      return c.json({ error: "files array is required" }, 400);
+    }
+
+    const result = await syncProjectFiles(c.env as VaultEnv, {
+      slug: c.req.param("slug"),
+      name: body.name,
+      description: body.description,
+      rootPath: body.rootPath,
+      tags: body.tags,
+      device: body.device,
+      allowSecrets: Boolean(body.allowSecrets),
+      files: body.files,
+      deletePaths: body.deletePaths,
+    });
+    return c.json(result);
+  });
+
+  app.post("/api/projects/:slug/pull", async (c) => {
+    const body = await c.req.json<{ paths?: string[] }>();
+    const paths = body.paths ?? [];
+    if (!Array.isArray(paths) || paths.length === 0) {
+      return c.json({ error: "paths array is required" }, 400);
+    }
+    const result = await pullProjectFiles(c.env as VaultEnv, c.req.param("slug"), paths);
+    return c.json(result);
+  });
+
+  app.get("/api/projects/:slug", async (c) => {
+    const compact = c.req.query("compact") === "1" || c.req.query("compact") === "true";
+    const result = await getProject(c.env as VaultEnv, c.req.param("slug"), { compact });
+    if (!result) return c.json({ error: "Not found" }, 404);
+    return c.json(result);
+  });
+
+  app.delete("/api/projects/:slug", async (c) => {
+    const deleted = await deleteProject(c.env as VaultEnv, c.req.param("slug"));
     if (!deleted) return c.json({ error: "Not found" }, 404);
     return c.json({ deleted: true });
   });

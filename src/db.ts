@@ -11,7 +11,7 @@ export function isTaskStatus(value: unknown): value is TaskStatus {
   return value === "open" || value === "in_progress" || value === "done" || value === "cancelled";
 }
 
-function clampLimit(limit?: number): number {
+export function clampLimit(limit?: number): number {
   return Math.min(Math.max(limit ?? 100, 1), 500);
 }
 
@@ -188,6 +188,32 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sync_events_created ON sync_events (created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS projects (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    root_path TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]',
+    file_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    source_device TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects (updated_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS project_files (
+    project_slug TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    r2_key TEXT NOT NULL,
+    symbols TEXT NOT NULL DEFAULT '',
+    preview TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, rel_path)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_project_files_slug ON project_files (project_slug, rel_path)`,
 ] as const;
 
 const schemaReady = new WeakMap<D1Database, Promise<void>>();
@@ -865,13 +891,15 @@ export async function getVaultSummary(env: VaultEnv): Promise<{
     knowledge: number;
     memories: number;
     tasks: number;
+    projects: number;
   };
   recentSyncs: SyncEventRecord[];
 }> {
-  const [itemCounts, memCount, taskCount, syncRows] = await env.VAULT_DB.batch([
+  const [itemCounts, memCount, taskCount, projCount, syncRows] = await env.VAULT_DB.batch([
     env.VAULT_DB.prepare("SELECT kind, COUNT(*) as count FROM vault_items GROUP BY kind"),
     env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM memories"),
     env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM tasks"),
+    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM projects"),
     env.VAULT_DB.prepare("SELECT * FROM sync_events ORDER BY created_at DESC LIMIT 10"),
   ]);
 
@@ -884,6 +912,7 @@ export async function getVaultSummary(env: VaultEnv): Promise<{
 
   const memTotal = ((memCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
   const taskTotal = ((taskCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
+  const projTotal = ((projCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
 
   return {
     counts: {
@@ -892,6 +921,7 @@ export async function getVaultSummary(env: VaultEnv): Promise<{
       knowledge: byKind.knowledge,
       memories: Number(memTotal),
       tasks: Number(taskTotal),
+      projects: Number(projTotal),
     },
     recentSyncs: ((syncRows?.results ?? []) as SyncEventRow[]).map((r) => ({
       id: r.id,

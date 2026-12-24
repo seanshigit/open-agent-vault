@@ -10,6 +10,7 @@ import {
   upsertVaultItem,
   type VaultEnv,
 } from "./db";
+import { getProjectFile, listProjects, searchProjectFiles } from "./projects";
 import { VaultSecretError, assertNoSecrets } from "./redaction";
 
 interface JsonRpcRequest {
@@ -121,6 +122,42 @@ const MCP_TOOLS = [
         project: { type: "string" },
         query: { type: "string" },
         limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "project_list",
+    description: "List cloud-archived local projects with file counts and metadata.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional keyword filter on slug, name, or description" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "project_search",
+    description: "Search indexed files, symbols, and previews across cloud-archived projects.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string", description: "Symbol name, file path, or keyword" },
+        project: { type: "string", description: "Optional project slug filter" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "project_get_file",
+    description: "Directly recall the full source content of a file from a cloud-archived project.",
+    inputSchema: {
+      type: "object",
+      required: ["project", "path"],
+      properties: {
+        project: { type: "string", description: "Project slug" },
+        path: { type: "string", description: "Relative file path inside the project" },
       },
     },
   },
@@ -279,6 +316,40 @@ export async function handleMcpRequest(
             limit: asNumber(args.limit),
           });
           return { jsonrpc: "2.0", id, result: textResult({ tasks }) };
+        }
+
+        case "project_list": {
+          const projects = await listProjects(env, {
+            query: asString(args.query),
+            limit: asNumber(args.limit),
+          });
+          return { jsonrpc: "2.0", id, result: textResult({ projects }) };
+        }
+
+        case "project_search": {
+          const query = asString(args.query);
+          if (!query?.trim()) {
+            return { jsonrpc: "2.0", id, result: textResult("query is required", true) };
+          }
+          const files = await searchProjectFiles(env, {
+            query,
+            project: asString(args.project),
+            limit: asNumber(args.limit),
+          });
+          return { jsonrpc: "2.0", id, result: textResult({ files }) };
+        }
+
+        case "project_get_file": {
+          const project = asString(args.project);
+          const relPath = asString(args.path);
+          if (!project || !relPath) {
+            return { jsonrpc: "2.0", id, result: textResult("project and path are required", true) };
+          }
+          const file = await getProjectFile(env, project, relPath);
+          if (!file) {
+            return { jsonrpc: "2.0", id, result: textResult("Project file not found", true) };
+          }
+          return { jsonrpc: "2.0", id, result: textResult(file) };
         }
 
         default:
