@@ -1,16 +1,16 @@
 import {
   createMemory,
   getVaultItem,
+  isKind,
+  isTaskStatus,
   listMemories,
   listTasks,
   listVaultItems,
   upsertTask,
   upsertVaultItem,
-  type TaskStatus,
   type VaultEnv,
-  type VaultItemKind,
 } from "./db";
-import { scanForSecrets } from "./redaction";
+import { VaultSecretError, assertNoSecrets } from "./redaction";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -146,14 +146,6 @@ function asStringArray(value: unknown): string[] | undefined {
   return value.filter((x): x is string => typeof x === "string");
 }
 
-function isKind(value: unknown): value is VaultItemKind {
-  return value === "skill" || value === "rule" || value === "knowledge";
-}
-
-function isTaskStatus(value: unknown): value is TaskStatus {
-  return value === "open" || value === "in_progress" || value === "done" || value === "cancelled";
-}
-
 export async function handleMcpRequest(
   env: VaultEnv,
   req: JsonRpcRequest,
@@ -222,14 +214,7 @@ export async function handleMcpRequest(
               result: textResult("kind, slug, and content are required", true),
             };
           }
-          const secrets = scanForSecrets(content);
-          if (secrets.length > 0) {
-            return {
-              jsonrpc: "2.0",
-              id,
-              result: textResult({ error: "Upload blocked: secret patterns detected", secrets }, true),
-            };
-          }
+          assertNoSecrets(content, false, "Upload blocked: secret patterns detected");
           const saved = await upsertVaultItem(env, {
             kind: args.kind,
             slug: args.slug as string,
@@ -247,14 +232,7 @@ export async function handleMcpRequest(
           if (!content?.trim()) {
             return { jsonrpc: "2.0", id, result: textResult("content is required", true) };
           }
-          const secrets = scanForSecrets(content);
-          if (secrets.length > 0) {
-            return {
-              jsonrpc: "2.0",
-              id,
-              result: textResult({ error: "Save blocked: secret patterns detected", secrets }, true),
-            };
-          }
+          assertNoSecrets(content, false, "Save blocked: secret patterns detected");
           const memory = await createMemory(env, {
             content,
             category: asString(args.category),
@@ -280,14 +258,7 @@ export async function handleMcpRequest(
             return { jsonrpc: "2.0", id, result: textResult("title is required", true) };
           }
           const notes = asString(args.notes);
-          const secrets = scanForSecrets([title, notes ?? ""].join("\n"));
-          if (secrets.length > 0) {
-            return {
-              jsonrpc: "2.0",
-              id,
-              result: textResult({ error: "Save blocked: secret patterns detected", secrets }, true),
-            };
-          }
+          assertNoSecrets([title, notes ?? ""].join("\n"), false, "Save blocked: secret patterns detected");
           const task = await upsertTask(env, {
             id: asString(args.id),
             title,
@@ -318,6 +289,13 @@ export async function handleMcpRequest(
           };
       }
     } catch (err) {
+      if (err instanceof VaultSecretError) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: textResult({ error: err.message, secrets: err.secrets }, true),
+        };
+      }
       return {
         jsonrpc: "2.0",
         id,

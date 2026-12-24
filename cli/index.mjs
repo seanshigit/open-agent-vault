@@ -27,17 +27,21 @@ function resolveCanonicalPath(targetAbs) {
   while (true) {
     try {
       fs.lstatSync(cur);
-      const real = fs.realpathSync(cur);
-      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
     } catch (err) {
       if (err && err.code === "ENOENT") {
         const parent = path.dirname(cur);
         if (parent === cur) return path.resolve(targetAbs);
         parts.push(path.basename(cur));
         cur = parent;
-      } else {
-        return null;
+        continue;
       }
+      return null;
+    }
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      return null;
     }
   }
 }

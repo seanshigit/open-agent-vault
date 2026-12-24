@@ -11,6 +11,8 @@ import {
   deleteVaultItem,
   getVaultItem,
   getVaultSummary,
+  isKind,
+  isTaskStatus,
   listMemories,
   listTasks,
   listVaultItems,
@@ -24,25 +26,12 @@ import {
   type VaultItemKind,
 } from "./db";
 import { handleMcpRequest } from "./mcp";
-import { scanForSecrets } from "./redaction";
+import { VaultSecretError, assertNoSecrets, scanForSecrets } from "./redaction";
 import { renderDashboardHtml } from "./ui";
 
 type AppBindings = Cloudflare.Env & {
   VAULT_API_KEY?: string;
 };
-
-const VALID_KINDS = new Set<VaultItemKind>(["skill", "rule", "knowledge"]);
-const VALID_TASK_STATUSES = new Set<TaskStatus>(["open", "in_progress", "done", "cancelled"]);
-
-function parseKind(raw: string | undefined): VaultItemKind | null {
-  if (!raw || !VALID_KINDS.has(raw as VaultItemKind)) return null;
-  return raw as VaultItemKind;
-}
-
-function parseTaskStatus(raw: string | undefined): TaskStatus | undefined {
-  if (!raw || !VALID_TASK_STATUSES.has(raw as TaskStatus)) return undefined;
-  return raw as TaskStatus;
-}
 
 export function createApp() {
   const app = new Hono<{ Bindings: AppBindings }>();
@@ -79,14 +68,9 @@ export function createApp() {
     await next();
   };
 
-  app.use("/api/summary", requireAuth);
-  app.use("/api/items", requireAuth);
-  app.use("/api/items/*", requireAuth);
-  app.use("/api/sync/*", requireAuth);
-  app.use("/api/memories", requireAuth);
-  app.use("/api/memories/*", requireAuth);
-  app.use("/api/tasks", requireAuth);
-  app.use("/api/tasks/*", requireAuth);
+  app.use("/api/*", async (c, next) =>
+    c.req.path === "/api/health" ? next() : requireAuth(c, next),
+  );
   app.use("/mcp", requireAuth);
 
   app.get("/api/summary", async (c) => {
@@ -96,12 +80,11 @@ export function createApp() {
 
   app.get("/api/items", async (c) => {
     const kindParam = c.req.query("kind");
-    const kind = kindParam ? parseKind(kindParam) : undefined;
-    if (kindParam && !kind) {
+    if (kindParam && !isKind(kindParam)) {
       return c.json({ error: "Invalid kind (expected skill, rule, or knowledge)" }, 400);
     }
     const items = await listVaultItems(c.env as VaultEnv, {
-      kind: kind ?? undefined,
+      kind: isKind(kindParam) ? kindParam : undefined,
       query: c.req.query("q"),
       limit: Number(c.req.query("limit") || 100),
     });
@@ -109,18 +92,18 @@ export function createApp() {
   });
 
   app.get("/api/items/:kind/:slug{.+}", async (c) => {
-    const kind = parseKind(c.req.param("kind"));
+    const kind = c.req.param("kind");
     const slug = decodeURIComponent(c.req.param("slug"));
-    if (!kind) return c.json({ error: "Invalid kind" }, 400);
+    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
     const item = await getVaultItem(c.env as VaultEnv, kind, slug);
     if (!item) return c.json({ error: "Not found" }, 404);
     return c.json({ item });
   });
 
   app.put("/api/items/:kind/:slug{.+}", async (c) => {
-    const kind = parseKind(c.req.param("kind"));
+    const kind = c.req.param("kind");
     const slug = decodeURIComponent(c.req.param("slug"));
-    if (!kind) return c.json({ error: "Invalid kind" }, 400);
+    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
 
     const body = await c.req.json<{
       title?: string;
@@ -136,16 +119,7 @@ export function createApp() {
     if (typeof body.content !== "string") {
       return c.json({ error: "content (string) is required" }, 400);
     }
-
-    if (!body.allowSecrets) {
-      const secrets = scanForSecrets(body.content);
-      if (secrets.length > 0) {
-        return c.json(
-          { error: "Upload blocked: secret patterns detected", secrets },
-          422,
-        );
-      }
-    }
+    assertNoSecrets(body.content, body.allowSecrets, "Upload blocked: secret patterns detected");
 
     const result = await upsertVaultItem(c.env as VaultEnv, {
       kind,
@@ -162,9 +136,9 @@ export function createApp() {
   });
 
   app.delete("/api/items/:kind/:slug{.+}", async (c) => {
-    const kind = parseKind(c.req.param("kind"));
+    const kind = c.req.param("kind");
     const slug = decodeURIComponent(c.req.param("slug"));
-    if (!kind) return c.json({ error: "Invalid kind" }, 400);
+    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
     const deleted = await deleteVaultItem(c.env as VaultEnv, kind, slug);
     if (!deleted) return c.json({ error: "Not found" }, 404);
     return c.json({ deleted: true });
@@ -192,30 +166,16 @@ export function createApp() {
     }
 
     // Validate the entire batch before writing any item to R2/D1.
-    const validated: Array<{
-      kind: VaultItemKind;
-      slug: string;
-      title?: string;
-      content: string;
-      targetPath: string;
-      tags?: string[];
-      expectedSha256?: string;
-    }> = [];
     for (const entry of items) {
-      const kind = parseKind(entry?.kind);
-      if (!kind || typeof entry.slug !== "string" || !normalizeSlug(entry.slug) || typeof entry.content !== "string") {
+      if (
+        !isKind(entry?.kind) ||
+        typeof entry.slug !== "string" ||
+        !normalizeSlug(entry.slug) ||
+        typeof entry.content !== "string"
+      ) {
         return c.json({ error: "Each item requires valid kind, slug, and content" }, 400);
       }
-      const targetPath = validateTargetPath(entry.targetPath);
-      validated.push({
-        kind,
-        slug: entry.slug,
-        title: entry.title,
-        content: entry.content,
-        targetPath,
-        tags: entry.tags,
-        expectedSha256: entry.expectedSha256,
-      });
+      validateTargetPath(entry.targetPath);
     }
 
     const device = body.device?.trim() || "cli";
@@ -228,7 +188,7 @@ export function createApp() {
     }> = [];
     const results: Array<{ slug: string; kind: VaultItemKind; version: number; unchanged: boolean }> = [];
 
-    for (const entry of validated) {
+    for (const entry of items) {
       if (!body.allowSecrets) {
         const secrets = scanForSecrets(entry.content);
         if (secrets.length > 0) {
@@ -311,15 +271,7 @@ export function createApp() {
     if (!body.content?.trim()) {
       return c.json({ error: "content is required" }, 400);
     }
-    if (!body.allowSecrets) {
-      const secrets = scanForSecrets(body.content);
-      if (secrets.length > 0) {
-        return c.json(
-          { error: "Save blocked: secret patterns detected", secrets },
-          422,
-        );
-      }
-    }
+    assertNoSecrets(body.content, body.allowSecrets, "Save blocked: secret patterns detected");
     const memory = await createMemory(c.env as VaultEnv, {
       content: body.content,
       category: body.category,
@@ -337,8 +289,9 @@ export function createApp() {
   });
 
   app.get("/api/tasks", async (c) => {
+    const statusParam = c.req.query("status");
     const tasks = await listTasks(c.env as VaultEnv, {
-      status: parseTaskStatus(c.req.query("status")),
+      status: isTaskStatus(statusParam) ? statusParam : undefined,
       project: c.req.query("project"),
       query: c.req.query("q"),
       limit: Number(c.req.query("limit") || 100),
@@ -360,19 +313,15 @@ export function createApp() {
     if (!body.title?.trim()) {
       return c.json({ error: "title is required" }, 400);
     }
-    if (!body.allowSecrets) {
-      const secrets = scanForSecrets([body.title, body.notes ?? ""].join("\n"));
-      if (secrets.length > 0) {
-        return c.json(
-          { error: "Save blocked: secret patterns detected", secrets },
-          422,
-        );
-      }
-    }
+    assertNoSecrets(
+      [body.title, body.notes ?? ""].join("\n"),
+      body.allowSecrets,
+      "Save blocked: secret patterns detected",
+    );
     const task = await upsertTask(c.env as VaultEnv, {
       id: body.id,
       title: body.title,
-      status: parseTaskStatus(body.status),
+      status: isTaskStatus(body.status) ? body.status : undefined,
       notes: body.notes,
       project: body.project,
       tags: body.tags,
@@ -399,6 +348,9 @@ export function createApp() {
   app.onError((err, c) => {
     if (err instanceof VaultInputError) {
       return c.json({ error: err.message }, 400);
+    }
+    if (err instanceof VaultSecretError) {
+      return c.json({ error: err.message, secrets: err.secrets }, 422);
     }
     if (err instanceof VaultConflictError) {
       return c.json(

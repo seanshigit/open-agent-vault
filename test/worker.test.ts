@@ -390,6 +390,7 @@ describe("Open Agent Vault Worker", () => {
     fs.mkdirSync(skillRoot, { recursive: true });
     fs.mkdirSync(outsideDir, { recursive: true });
     fs.symlinkSync(outsideDir, path.join(skillRoot, "escape-link"));
+    fs.symlinkSync(path.join(tmpRoot, "nonexistent-outside"), path.join(skillRoot, "dangling-link"));
 
     try {
       const cfg = {
@@ -404,6 +405,7 @@ describe("Open Agent Vault Worker", () => {
       expect(resolveAllowedPullTarget("/etc/passwd", cfg, fakeHome)).toBeNull();
       expect(resolveAllowedPullTarget("~/.agents/skills/../../.zshrc", cfg, fakeHome)).toBeNull();
       expect(resolveAllowedPullTarget("~/.agents/skills/escape-link/SKILL.md", cfg, fakeHome)).toBeNull();
+      expect(resolveAllowedPullTarget("~/.agents/skills/dangling-link/SKILL.md", cfg, fakeHome)).toBeNull();
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

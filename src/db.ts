@@ -3,6 +3,18 @@ import { sha256Hex } from "./auth";
 export type VaultItemKind = "skill" | "rule" | "knowledge";
 export type TaskStatus = "open" | "in_progress" | "done" | "cancelled";
 
+export function isKind(value: unknown): value is VaultItemKind {
+  return value === "skill" || value === "rule" || value === "knowledge";
+}
+
+export function isTaskStatus(value: unknown): value is TaskStatus {
+  return value === "open" || value === "in_progress" || value === "done" || value === "cancelled";
+}
+
+function clampLimit(limit?: number): number {
+  return Math.min(Math.max(limit ?? 100, 1), 500);
+}
+
 export class VaultInputError extends Error {
   constructor(message: string) {
     super(message);
@@ -258,8 +270,7 @@ export async function listVaultItems(
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
-  binds.push(limit);
+  binds.push(clampLimit(opts.limit));
 
   const result = await env.VAULT_DB.prepare(
     `SELECT * FROM vault_items ${where} ORDER BY updated_at DESC LIMIT ?`,
@@ -360,8 +371,11 @@ export async function upsertVaultItem(
     },
   });
 
+  const id = existing?.id ?? crypto.randomUUID();
+  const version = existing ? existing.version + 1 : 1;
+  const createdAt = existing?.created_at ?? now;
+
   if (existing) {
-    const nextVersion = existing.version + 1;
     await env.VAULT_DB.prepare(
       `UPDATE vault_items
        SET title = ?, target_path = ?, tags = ?, sha256 = ?, size_bytes = ?,
@@ -377,53 +391,35 @@ export async function upsertVaultItem(
         r2Key,
         preview,
         sourceDevice,
-        nextVersion,
+        version,
         now,
-        existing.id,
+        id,
       )
       .run();
-
-    return {
-      item: {
-        ...mapItemRow(existing),
+  } else {
+    await env.VAULT_DB.prepare(
+      `INSERT INTO vault_items (
+        id, kind, slug, title, target_path, tags, sha256, size_bytes,
+        r2_key, preview, source_device, version, updated_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+    )
+      .bind(
+        id,
+        input.kind,
+        cleanSlug,
         title,
         targetPath,
-        tags: input.tags ?? [],
-        sha256: digest,
+        tagsJson,
+        digest,
         sizeBytes,
         r2Key,
         preview,
         sourceDevice,
-        version: nextVersion,
-        updatedAt: now,
-      },
-      unchanged: false,
-    };
+        now,
+        createdAt,
+      )
+      .run();
   }
-
-  const id = crypto.randomUUID();
-  await env.VAULT_DB.prepare(
-    `INSERT INTO vault_items (
-      id, kind, slug, title, target_path, tags, sha256, size_bytes,
-      r2_key, preview, source_device, version, updated_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-  )
-    .bind(
-      id,
-      input.kind,
-      cleanSlug,
-      title,
-      targetPath,
-      tagsJson,
-      digest,
-      sizeBytes,
-      r2Key,
-      preview,
-      sourceDevice,
-      now,
-      now,
-    )
-    .run();
 
   return {
     item: {
@@ -438,9 +434,9 @@ export async function upsertVaultItem(
       r2Key,
       preview,
       sourceDevice,
-      version: 1,
+      version,
       updatedAt: now,
-      createdAt: now,
+      createdAt,
     },
     unchanged: false,
   };
@@ -484,8 +480,7 @@ export async function listMemories(
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
-  binds.push(limit);
+  binds.push(clampLimit(opts.limit));
 
   const result = await env.VAULT_DB.prepare(
     `SELECT * FROM memories ${where} ORDER BY importance DESC, updated_at DESC LIMIT ?`,
@@ -559,8 +554,7 @@ export async function listTasks(
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
-  binds.push(limit);
+  binds.push(clampLimit(opts.limit));
 
   const result = await env.VAULT_DB.prepare(
     `SELECT * FROM tasks ${where} ORDER BY updated_at DESC LIMIT ?`,
@@ -585,75 +579,48 @@ export async function upsertTask(
 ): Promise<TaskRecord> {
   const validatedId = validateTaskId(input.id);
   const now = new Date().toISOString();
+  const title = input.title.trim();
   const status: TaskStatus = input.status ?? "open";
   const notes = input.notes ?? "";
   const project = input.project?.trim() ?? "";
   const tags = input.tags ?? [];
   const sourceAgent = input.sourceAgent?.trim() || "manual";
 
-  if (validatedId) {
-    const existing = await env.VAULT_DB.prepare("SELECT * FROM tasks WHERE id = ?")
-      .bind(validatedId)
-      .first<TaskRow>();
-    if (existing) {
-      await env.VAULT_DB.prepare(
-        `UPDATE tasks SET title = ?, status = ?, notes = ?, project = ?, tags = ?, source_agent = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-        .bind(
-          input.title.trim(),
-          status,
-          notes,
-          project,
-          JSON.stringify(tags),
-          sourceAgent,
-          now,
-          validatedId,
-        )
-        .run();
+  const existing = validatedId
+    ? await env.VAULT_DB.prepare("SELECT * FROM tasks WHERE id = ?")
+        .bind(validatedId)
+        .first<TaskRow>()
+    : null;
 
-      return {
-        id: existing.id,
-        title: input.title.trim(),
-        status,
-        notes,
-        project,
-        tags,
-        sourceAgent,
-        updatedAt: now,
-        createdAt: existing.created_at,
-      };
-    }
-  }
+  const id = existing?.id ?? validatedId ?? crypto.randomUUID();
+  const createdAt = existing?.created_at ?? now;
 
-  const id = validatedId || crypto.randomUUID();
-  await env.VAULT_DB.prepare(
-    `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      id,
-      input.title.trim(),
-      status,
-      notes,
-      project,
-      JSON.stringify(tags),
-      sourceAgent,
-      now,
-      now,
+  if (existing) {
+    await env.VAULT_DB.prepare(
+      `UPDATE tasks SET title = ?, status = ?, notes = ?, project = ?, tags = ?, source_agent = ?, updated_at = ?
+       WHERE id = ?`,
     )
-    .run();
+      .bind(title, status, notes, project, JSON.stringify(tags), sourceAgent, now, id)
+      .run();
+  } else {
+    await env.VAULT_DB.prepare(
+      `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(id, title, status, notes, project, JSON.stringify(tags), sourceAgent, now, createdAt)
+      .run();
+  }
 
   return {
     id,
-    title: input.title.trim(),
+    title,
     status,
     notes,
     project,
     tags,
     sourceAgent,
     updatedAt: now,
-    createdAt: now,
+    createdAt,
   };
 }
 

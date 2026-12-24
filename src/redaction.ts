@@ -4,6 +4,28 @@ export interface SecretFinding {
   snippet: string;
 }
 
+export class VaultSecretError extends Error {
+  readonly secrets: SecretFinding[];
+
+  constructor(secrets: SecretFinding[], message = "Blocked: secret patterns detected") {
+    super(message);
+    this.name = "VaultSecretError";
+    this.secrets = secrets;
+  }
+}
+
+export function assertNoSecrets(
+  content: string,
+  allowSecrets = false,
+  message?: string,
+): void {
+  if (allowSecrets) return;
+  const secrets = scanForSecrets(content);
+  if (secrets.length > 0) {
+    throw new VaultSecretError(secrets, message);
+  }
+}
+
 const SECRET_RULES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
   { name: "Private Key Block", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
   { name: "OpenAI / Stripe Key", pattern: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/ },

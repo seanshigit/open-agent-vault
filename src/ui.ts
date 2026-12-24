@@ -385,22 +385,16 @@ export function renderDashboardHtml(vaultName: string): string {
       await loadAll();
     }
 
-    $("itemsList").addEventListener("click", (e) => {
+    $("app").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-action]");
       if (!btn) return;
-      const { action, kind, slug } = btn.dataset;
-      if (action === "view-item") viewItem(kind, slug).catch((err) => toast(err.message));
-      if (action === "del-item") delItem(kind, slug).catch((err) => toast(err.message));
-    });
-    $("memoriesList").addEventListener("click", (e) => {
-      const btn = e.target.closest("button[data-action='del-mem']");
-      if (!btn) return;
-      delMem(btn.dataset.id).catch((err) => toast(err.message));
-    });
-    $("tasksList").addEventListener("click", (e) => {
-      const btn = e.target.closest("button[data-action='del-task']");
-      if (!btn) return;
-      delTask(btn.dataset.id).catch((err) => toast(err.message));
+      const { action, kind, slug, id } = btn.dataset;
+      const run =
+        action === "view-item" ? viewItem(kind, slug) :
+        action === "del-item" ? delItem(kind, slug) :
+        action === "del-mem" ? delMem(id) :
+        action === "del-task" ? delTask(id) : null;
+      if (run) run.catch((err) => toast(err.message));
     });
 
     async function connect() {
