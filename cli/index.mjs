@@ -567,25 +567,37 @@ async function cmdProject(sub, rest, flags) {
     const changed = localFiles.filter((f) => remoteSha.get(f.relPath) !== f.sha256);
     const deletePaths = remoteFiles.map((f) => f.relPath).filter((p) => !localPaths.has(p));
 
-    const res = await apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}/sync`, {
-      method: "POST",
-      body: JSON.stringify({
-        name: flags.name || slug,
-        description: flags.description || "",
-        rootPath: dir,
-        device: cfg.device || os.hostname(),
-        allowSecrets: Boolean(flags["allow-secrets"]),
-        files: changed.map(({ relPath, content }) => ({ relPath, content })),
-        deletePaths,
-      }),
-    });
+    const fileChunks = changed.length > 0 ? chunkArray(changed, PUSH_CHUNK_SIZE) : [[]];
+    const responses = await Promise.all(
+      fileChunks.map((chunk, idx) =>
+        apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}/sync`, {
+          method: "POST",
+          body: JSON.stringify({
+            name: flags.name || slug,
+            description: flags.description || "",
+            rootPath: dir,
+            device: cfg.device || os.hostname(),
+            allowSecrets: Boolean(flags["allow-secrets"]),
+            files: chunk.map(({ relPath, content }) => ({ relPath, content })),
+            deletePaths: idx === 0 ? deletePaths : [],
+          }),
+        }),
+      ),
+    );
+
+    const totalUploaded = responses.reduce((s, r) => s + (r.uploaded || 0), 0);
+    const totalUnchanged =
+      localFiles.length - changed.length + responses.reduce((s, r) => s + (r.unchanged || 0), 0);
+    const totalDeleted = responses.reduce((s, r) => s + (r.deleted || 0), 0);
+    const allBlocked = responses.flatMap((r) => r.blocked || []);
+    const finalCount = responses[responses.length - 1]?.project?.fileCount ?? localFiles.length;
 
     console.log(
-      `Project '${slug}' synced: ${res.uploaded} uploaded, ${localFiles.length - changed.length + res.unchanged} unchanged, ${res.deleted} deleted (total ${res.project.fileCount} files).`,
+      `Project '${slug}' synced: ${totalUploaded} uploaded, ${totalUnchanged} unchanged, ${totalDeleted} deleted (total ${finalCount} files).`,
     );
-    if (res.blocked?.length) {
-      console.warn(`Blocked ${res.blocked.length} file(s) containing secret patterns:`);
-      for (const b of res.blocked) {
+    if (allBlocked.length) {
+      console.warn(`Blocked ${allBlocked.length} file(s) containing secret patterns:`);
+      for (const b of allBlocked) {
         console.warn(`  - ${b.relPath}: ${b.secrets.map((s) => `${s.rule}@L${s.line}`).join(", ")}`);
       }
     }
@@ -661,11 +673,17 @@ async function cmdProject(sub, rest, flags) {
 
     let written = 0;
     if (toFetch.length > 0) {
-      const { items } = await apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}/pull`, {
-        method: "POST",
-        body: JSON.stringify({ paths: toFetch.map((e) => e.relPath) }),
-      });
-      const fetchedMap = new Map(items.map((it) => [it.relPath, it.content]));
+      const pullResponses = await Promise.all(
+        chunkArray(toFetch, PULL_CHUNK_SIZE).map((chunk) =>
+          apiRequest(cfg, `/api/projects/${encodeURIComponent(slug)}/pull`, {
+            method: "POST",
+            body: JSON.stringify({ paths: chunk.map((e) => e.relPath) }),
+          }),
+        ),
+      );
+      const fetchedMap = new Map(
+        pullResponses.flatMap((res) => res.items || []).map((it) => [it.relPath, it.content]),
+      );
       for (const entry of toFetch) {
         const content = fetchedMap.get(entry.relPath);
         if (content === undefined) {

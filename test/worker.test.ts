@@ -132,6 +132,22 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
           if (normalized.startsWith("SELECT COUNT(*) as count FROM projects")) {
             return { results: [{ count: tables.projects.size }] as T[] };
           }
+          if (normalized.startsWith("SELECT COUNT(*) as file_count")) {
+            const slug = String(args[0]);
+            let file_count = 0;
+            let total_bytes = 0;
+            for (const row of tables.project_files.values()) {
+              if (row.project_slug === slug) {
+                file_count += 1;
+                total_bytes += Number(row.size_bytes ?? 0);
+              }
+            }
+            return { results: [{ file_count, total_bytes }] as T[] };
+          }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM projects WHERE slug = ?")) {
+            const row = tables.projects.get(String(args[0]));
+            return { results: (row ? [row] : []) as T[] };
+          }
           if (normalized.startsWith("SELECT * FROM projects")) {
             let rows = Array.from(tables.projects.values());
             if (normalized.includes("LIKE ?")) {
@@ -1047,6 +1063,33 @@ describe("Open Agent Vault Worker", () => {
       env,
     );
     expect(badRel.status).toBe(400);
+
+    // 4b. Batch pull omits duplicate preview, caps at 25 paths, and fails 502 on missing R2 blob
+    const pullOk = await app.request(
+      "/api/projects/demo-app/pull",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ paths: ["src/billing.ts", "missing.ts"] }),
+      },
+      env,
+    );
+    expect(pullOk.status).toBe(200);
+    expect(await pullOk.json()).toMatchObject({
+      items: [{ relPath: "src/billing.ts", preview: "", content: expect.stringContaining("calculateQuantumSettlement") }],
+      missing: ["missing.ts"],
+    });
+
+    const pullTooMany = await app.request(
+      "/api/projects/demo-app/pull",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ paths: Array.from({ length: 26 }, (_, i) => `f${i}.ts`) }),
+      },
+      env,
+    );
+    expect(pullTooMany.status).toBe(400);
 
     env._r2Store.delete("projects/demo-app/README.md");
     const missingBlob = await app.request(

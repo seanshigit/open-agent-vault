@@ -408,6 +408,9 @@ export function createApp() {
     if (!Array.isArray(paths) || paths.length === 0) {
       return c.json({ error: "paths array is required" }, 400);
     }
+    if (paths.length > 25) {
+      return c.json({ error: "Maximum 25 paths per /api/projects/:slug/pull request" }, 400);
+    }
     const result = await pullProjectFiles(c.env as VaultEnv, c.req.param("slug"), paths);
     return c.json(result);
   });

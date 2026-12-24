@@ -209,29 +209,30 @@ export async function listProjects(
   return (res.results ?? []).map(mapProjectRow);
 }
 
+const COMPACT_PROJECT_FILE_COLUMNS =
+  "project_slug, rel_path, language, sha256, size_bytes, r2_key, symbols, updated_at";
+
 export async function getProject(
   env: VaultEnv,
   rawSlug: string,
   opts: { compact?: boolean } = {},
 ): Promise<{ project: ProjectMeta; files: ProjectFileMeta[] } | null> {
   const slug = validateProjectSlug(rawSlug);
-  const row = await env.VAULT_DB.prepare("SELECT * FROM projects WHERE slug = ?")
-    .bind(slug)
-    .first<ProjectRow>();
-  if (!row) return null;
+  const cols = opts.compact ? COMPACT_PROJECT_FILE_COLUMNS : "*";
 
-  const cols = opts.compact
-    ? "project_slug, rel_path, language, sha256, size_bytes, r2_key, symbols, updated_at"
-    : "*";
-  const fileRows = await env.VAULT_DB.prepare(
-    `SELECT ${cols} FROM project_files WHERE project_slug = ? ORDER BY rel_path ASC`,
-  )
-    .bind(slug)
-    .all<ProjectFileRow>();
+  const [projRes, filesRes] = await env.VAULT_DB.batch([
+    env.VAULT_DB.prepare("SELECT * FROM projects WHERE slug = ?").bind(slug),
+    env.VAULT_DB.prepare(
+      `SELECT ${cols} FROM project_files WHERE project_slug = ? ORDER BY rel_path ASC`,
+    ).bind(slug),
+  ]);
+
+  const row = (projRes?.results?.[0] as ProjectRow | undefined) ?? null;
+  if (!row) return null;
 
   return {
     project: mapProjectRow(row),
-    files: (fileRows.results ?? []).map(mapProjectFileRow),
+    files: ((filesRes?.results ?? []) as ProjectFileRow[]).map(mapProjectFileRow),
   };
 }
 
@@ -266,14 +267,35 @@ export async function pullProjectFiles(
 ): Promise<{ items: ProjectFileWithContent[]; missing: string[] }> {
   const slug = validateProjectSlug(rawSlug);
   const paths = rawPaths.map((p) => validateRelPath(p));
-  const items: ProjectFileWithContent[] = [];
-  const missing: string[] = [];
+  if (paths.length === 0) return { items: [], missing: [] };
 
-  for (const relPath of paths) {
-    const file = await getProjectFile(env, slug, relPath);
-    if (file) items.push(file);
-    else missing.push(relPath);
+  const batchRes = await env.VAULT_DB.batch<ProjectFileRow>(
+    paths.map((relPath) =>
+      env.VAULT_DB.prepare(
+        `SELECT ${COMPACT_PROJECT_FILE_COLUMNS} FROM project_files WHERE project_slug = ? AND rel_path = ?`,
+      ).bind(slug, relPath),
+    ),
+  );
+
+  const found: ProjectFileRow[] = [];
+  const missing: string[] = [];
+  for (let i = 0; i < paths.length; i += 1) {
+    const row = batchRes[i]?.results?.[0];
+    if (row) found.push(row);
+    else missing.push(paths[i]!);
   }
+
+  const items = await Promise.all(
+    found.map(async (row) => {
+      const obj = await env.VAULT_BUCKET.get(row.r2_key);
+      if (!obj) {
+        throw new VaultStorageError(
+          `Missing blob in R2 for project ${slug}/${row.rel_path} (${row.r2_key})`,
+        );
+      }
+      return { ...mapProjectFileRow(row), preview: "", content: await obj.text() };
+    }),
+  );
 
   return { items, missing };
 }
@@ -308,7 +330,7 @@ export async function syncProjectFiles(
   const device = input.device?.trim() || "cli";
 
   // Pre-validate all paths before touching R2/D1
-  const cleanFiles = input.files.map((f) => {
+  const validatedFiles = input.files.map((f) => {
     if (typeof f?.content !== "string") {
       throw new VaultInputError("Each project file requires relPath and string content");
     }
@@ -316,32 +338,9 @@ export async function syncProjectFiles(
   });
   const cleanDeletes = (input.deletePaths ?? []).map((p) => validateRelPath(p));
 
-  const existingProject = await env.VAULT_DB.prepare("SELECT * FROM projects WHERE slug = ?")
-    .bind(slug)
-    .first<ProjectRow>();
-
-  const name = input.name?.trim() || existingProject?.name || slug;
-  const description = input.description ?? existingProject?.description ?? "";
-  const rootPath = input.rootPath?.trim() ?? existingProject?.root_path ?? "";
-  const tags = input.tags ?? (existingProject ? parseTags(existingProject.tags) : []);
-  const createdAt = existingProject?.created_at ?? now;
-
-  if (!existingProject) {
-    await env.VAULT_DB.prepare(
-      `INSERT INTO projects (
-        slug, name, description, root_path, tags, file_count, total_bytes, source_device, updated_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
-    )
-      .bind(slug, name, description, rootPath, JSON.stringify(tags), device, now, createdAt)
-      .run();
-  }
-
   const blocked: Array<{ relPath: string; secrets: SecretFinding[] }> = [];
-  let uploaded = 0;
-  let unchanged = 0;
-  let deleted = 0;
-
-  for (const file of cleanFiles) {
+  const cleanFiles: Array<{ relPath: string; content: string }> = [];
+  for (const file of validatedFiles) {
     if (!input.allowSecrets) {
       const secrets = scanForSecrets(file.content);
       if (secrets.length > 0) {
@@ -349,82 +348,154 @@ export async function syncProjectFiles(
         continue;
       }
     }
+    cleanFiles.push(file);
+  }
 
-    const digest = await sha256Hex(file.content);
-    const existingFile = await env.VAULT_DB.prepare(
-      "SELECT sha256 FROM project_files WHERE project_slug = ? AND rel_path = ?",
-    )
-      .bind(slug, file.relPath)
-      .first<{ sha256: string }>();
+  // Prepare hashes, languages, symbols, and previews in parallel
+  const prepared = await Promise.all(
+    cleanFiles.map(async (file) => {
+      const digest = await sha256Hex(file.content);
+      const language = detectLanguage(file.relPath);
+      return {
+        relPath: file.relPath,
+        content: file.content,
+        digest,
+        sizeBytes: textEncoder.encode(file.content).byteLength,
+        r2Key: `projects/${slug}/${file.relPath}`,
+        language,
+        symbols: extractSymbols(file.content, language),
+        preview: file.content.slice(0, 600),
+      };
+    }),
+  );
 
-    if (existingFile && existingFile.sha256 === digest) {
+  // 1 D1 batch read: project row + existing file rows + rows to delete
+  const readStmts: D1PreparedStatement[] = [
+    env.VAULT_DB.prepare("SELECT * FROM projects WHERE slug = ?").bind(slug),
+    ...prepared.map((f) =>
+      env.VAULT_DB.prepare(
+        "SELECT sha256, size_bytes FROM project_files WHERE project_slug = ? AND rel_path = ?",
+      ).bind(slug, f.relPath),
+    ),
+    ...cleanDeletes.map((delPath) =>
+      env.VAULT_DB.prepare(
+        "SELECT r2_key, size_bytes FROM project_files WHERE project_slug = ? AND rel_path = ?",
+      ).bind(slug, delPath),
+    ),
+  ];
+  const readRes = await env.VAULT_DB.batch(readStmts);
+  const existingProject = (readRes[0]?.results?.[0] as ProjectRow | undefined) ?? null;
+
+  const name = input.name?.trim() || existingProject?.name || slug;
+  const description = input.description ?? existingProject?.description ?? "";
+  const rootPath = input.rootPath?.trim() ?? existingProject?.root_path ?? "";
+  const tags = input.tags ?? (existingProject ? parseTags(existingProject.tags) : []);
+  const createdAt = existingProject?.created_at ?? now;
+
+  let unchanged = 0;
+  let deltaFiles = 0;
+  let deltaBytes = 0;
+  const toWrite: typeof prepared = [];
+
+  for (let i = 0; i < prepared.length; i += 1) {
+    const f = prepared[i]!;
+    const existing = readRes[1 + i]?.results?.[0] as
+      | { sha256: string; size_bytes: number }
+      | undefined;
+    if (existing && existing.sha256 === f.digest) {
       unchanged += 1;
       continue;
     }
-
-    const r2Key = `projects/${slug}/${file.relPath}`;
-    const sizeBytes = textEncoder.encode(file.content).byteLength;
-    const language = detectLanguage(file.relPath);
-    const symbols = extractSymbols(file.content, language);
-    const preview = file.content.slice(0, 600);
-
-    await env.VAULT_BUCKET.put(r2Key, file.content, {
-      httpMetadata: { contentType: "text/plain; charset=utf-8" },
-      customMetadata: { project: slug, relPath: file.relPath, sha256: digest },
-    });
-
-    await env.VAULT_DB.prepare(
-      `INSERT INTO project_files (
-        project_slug, rel_path, language, sha256, size_bytes, r2_key, symbols, preview, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(project_slug, rel_path) DO UPDATE SET
-        language = excluded.language,
-        sha256 = excluded.sha256,
-        size_bytes = excluded.size_bytes,
-        r2_key = excluded.r2_key,
-        symbols = excluded.symbols,
-        preview = excluded.preview,
-        updated_at = excluded.updated_at`,
-    )
-      .bind(slug, file.relPath, language, digest, sizeBytes, r2Key, symbols, preview, now)
-      .run();
-
-    uploaded += 1;
-  }
-
-  for (const delPath of cleanDeletes) {
-    const row = await env.VAULT_DB.prepare(
-      "SELECT r2_key FROM project_files WHERE project_slug = ? AND rel_path = ?",
-    )
-      .bind(slug, delPath)
-      .first<{ r2_key: string }>();
-    if (row) {
-      await env.VAULT_BUCKET.delete(row.r2_key);
-      await env.VAULT_DB.prepare(
-        "DELETE FROM project_files WHERE project_slug = ? AND rel_path = ?",
-      )
-        .bind(slug, delPath)
-        .run();
-      deleted += 1;
+    toWrite.push(f);
+    if (existing) {
+      deltaBytes += f.sizeBytes - Number(existing.size_bytes ?? 0);
+    } else {
+      deltaFiles += 1;
+      deltaBytes += f.sizeBytes;
     }
   }
 
-  const stats = await env.VAULT_DB.prepare(
-    "SELECT COUNT(*) as file_count, COALESCE(SUM(size_bytes), 0) as total_bytes FROM project_files WHERE project_slug = ?",
-  )
-    .bind(slug)
-    .first<{ file_count: number; total_bytes: number }>();
+  const toDelete: Array<{ relPath: string; r2Key: string }> = [];
+  for (let i = 0; i < cleanDeletes.length; i += 1) {
+    const row = readRes[1 + prepared.length + i]?.results?.[0] as
+      | { r2_key: string; size_bytes: number }
+      | undefined;
+    if (row) {
+      toDelete.push({ relPath: cleanDeletes[i]!, r2Key: row.r2_key });
+      deltaFiles -= 1;
+      deltaBytes -= Number(row.size_bytes ?? 0);
+    }
+  }
 
-  const fileCount = Number(stats?.file_count ?? 0);
-  const totalBytes = Number(stats?.total_bytes ?? 0);
+  // Parallel R2 puts and deletes
+  if (toWrite.length > 0 || toDelete.length > 0) {
+    await Promise.all([
+      ...toWrite.map((f) =>
+        env.VAULT_BUCKET.put(f.r2Key, f.content, {
+          httpMetadata: { contentType: "text/plain; charset=utf-8" },
+          customMetadata: { project: slug, relPath: f.relPath, sha256: f.digest },
+        }),
+      ),
+      ...toDelete.map((d) => env.VAULT_BUCKET.delete(d.r2Key)),
+    ]);
+  }
 
-  await env.VAULT_DB.prepare(
-    `UPDATE projects
-     SET name = ?, description = ?, root_path = ?, tags = ?, file_count = ?, total_bytes = ?, source_device = ?, updated_at = ?
-     WHERE slug = ?`,
-  )
-    .bind(name, description, rootPath, JSON.stringify(tags), fileCount, totalBytes, device, now, slug)
-    .run();
+  const estFileCount = Math.max(0, Number(existingProject?.file_count ?? 0) + deltaFiles);
+  const estTotalBytes = Math.max(0, Number(existingProject?.total_bytes ?? 0) + deltaBytes);
+
+  // 1 D1 batch write: upsert project + upsert/delete project_files + exact stats query
+  const writeStmts: D1PreparedStatement[] = [];
+  if (!existingProject) {
+    writeStmts.push(
+      env.VAULT_DB.prepare(
+        `INSERT INTO projects (
+          slug, name, description, root_path, tags, file_count, total_bytes, source_device, updated_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+        ON CONFLICT(slug) DO NOTHING`,
+      ).bind(slug, name, description, rootPath, JSON.stringify(tags), device, now, createdAt),
+    );
+  }
+  for (const f of toWrite) {
+    writeStmts.push(
+      env.VAULT_DB.prepare(
+        `INSERT INTO project_files (
+          project_slug, rel_path, language, sha256, size_bytes, r2_key, symbols, preview, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_slug, rel_path) DO UPDATE SET
+          language = excluded.language,
+          sha256 = excluded.sha256,
+          size_bytes = excluded.size_bytes,
+          r2_key = excluded.r2_key,
+          symbols = excluded.symbols,
+          preview = excluded.preview,
+          updated_at = excluded.updated_at`,
+      ).bind(slug, f.relPath, f.language, f.digest, f.sizeBytes, f.r2Key, f.symbols, f.preview, now),
+    );
+  }
+  for (const d of toDelete) {
+    writeStmts.push(
+      env.VAULT_DB.prepare(
+        "DELETE FROM project_files WHERE project_slug = ? AND rel_path = ?",
+      ).bind(slug, d.relPath),
+    );
+  }
+  writeStmts.push(
+    env.VAULT_DB.prepare(
+      `UPDATE projects
+       SET name = ?, description = ?, root_path = ?, tags = ?, file_count = ?, total_bytes = ?, source_device = ?, updated_at = ?
+       WHERE slug = ?`,
+    ).bind(name, description, rootPath, JSON.stringify(tags), estFileCount, estTotalBytes, device, now, slug),
+    env.VAULT_DB.prepare(
+      "SELECT COUNT(*) as file_count, COALESCE(SUM(size_bytes), 0) as total_bytes FROM project_files WHERE project_slug = ?",
+    ).bind(slug),
+  );
+
+  const writeRes = await env.VAULT_DB.batch(writeStmts);
+  const stats = writeRes[writeRes.length - 1]?.results?.[0] as
+    | { file_count: number; total_bytes: number }
+    | undefined;
+  const fileCount = Number(stats?.file_count ?? estFileCount);
+  const totalBytes = Number(stats?.total_bytes ?? estTotalBytes);
 
   return {
     project: {
@@ -439,9 +510,9 @@ export async function syncProjectFiles(
       updatedAt: now,
       createdAt,
     },
-    uploaded,
+    uploaded: toWrite.length,
     unchanged,
-    deleted,
+    deleted: toDelete.length,
     blocked,
   };
 }
@@ -487,21 +558,21 @@ export async function searchProjectFiles(
 
 export async function deleteProject(env: VaultEnv, rawSlug: string): Promise<boolean> {
   const slug = validateProjectSlug(rawSlug);
-  const existing = await env.VAULT_DB.prepare("SELECT slug FROM projects WHERE slug = ?")
-    .bind(slug)
-    .first<{ slug: string }>();
-  if (!existing) return false;
+  const [projRes, filesRes] = await env.VAULT_DB.batch([
+    env.VAULT_DB.prepare("SELECT slug FROM projects WHERE slug = ?").bind(slug),
+    env.VAULT_DB.prepare("SELECT r2_key FROM project_files WHERE project_slug = ?").bind(slug),
+  ]);
 
-  const files = await env.VAULT_DB.prepare(
-    "SELECT r2_key FROM project_files WHERE project_slug = ?",
-  )
-    .bind(slug)
-    .all<{ r2_key: string }>();
+  if (!projRes?.results?.[0]) return false;
 
-  for (const f of files.results ?? []) {
-    await env.VAULT_BUCKET.delete(f.r2_key);
+  const files = (filesRes?.results ?? []) as Array<{ r2_key: string }>;
+  if (files.length > 0) {
+    await Promise.all(files.map((f) => env.VAULT_BUCKET.delete(f.r2_key)));
   }
-  await env.VAULT_DB.prepare("DELETE FROM project_files WHERE project_slug = ?").bind(slug).run();
-  await env.VAULT_DB.prepare("DELETE FROM projects WHERE slug = ?").bind(slug).run();
+
+  await env.VAULT_DB.batch([
+    env.VAULT_DB.prepare("DELETE FROM project_files WHERE project_slug = ?").bind(slug),
+    env.VAULT_DB.prepare("DELETE FROM projects WHERE slug = ?").bind(slug),
+  ]);
   return true;
 }
