@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/hero.jpg" alt="Open Agent Vault — 把散落本地的 AI 资产，统一收进私有云" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/seanshigit/open-agent-vault@b69bd7f/assets/hero.jpg" alt="Open Agent Vault — 把散落本地的 AI 资产，统一收进私有云" width="100%" />
 </p>
 
 <h1 align="center">Open Agent Vault (<code>oav</code>)</h1>
@@ -41,7 +41,7 @@
 无需单独构建前端，部署 Worker 即自带深色控制台；本地零依赖 Node 20+ CLI 一条命令完成跨机增量同步。
 
 <p align="center">
-  <img src="./assets/dashboard-showcase.jpg" alt="Open Agent Vault Web Dashboard and CLI Preview" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/seanshigit/open-agent-vault@b69bd7f/assets/dashboard-showcase.jpg" alt="Open Agent Vault Web Dashboard and CLI Preview" width="100%" />
 </p>
 
 ---
@@ -73,7 +73,7 @@
 ## 系统架构 · Architecture
 
 <p align="center">
-  <img src="./assets/architecture.jpg" alt="Open Agent Vault Architecture on Cloudflare Edge" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/seanshigit/open-agent-vault@b69bd7f/assets/architecture.jpg" alt="Open Agent Vault Architecture on Cloudflare Edge" width="100%" />
 </p>
 
 <details>
@@ -116,7 +116,7 @@ flowchart LR
 把个人开发配置放上云端，最不能妥协的是**安全底线**、**不丢数据**和**够快够省**。经过多轮对抗审查与数据驱动压测优化，核心保障全部落实在代码与 11 项自动化测试中：
 
 <p align="center">
-  <img src="./assets/security-performance.jpg" alt="Open Agent Vault v3 Security Guarantees and Benchmarked Performance" width="100%" />
+  <img src="https://cdn.jsdelivr.net/gh/seanshigit/open-agent-vault@b69bd7f/assets/security-performance.jpg" alt="Open Agent Vault v3 Security Guarantees and Benchmarked Performance" width="100%" />
 </p>
 
 ### 核心安全底线
