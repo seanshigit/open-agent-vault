@@ -279,11 +279,20 @@ export async function handleMcpRequest(
           if (!title?.trim()) {
             return { jsonrpc: "2.0", id, result: textResult("title is required", true) };
           }
+          const notes = asString(args.notes);
+          const secrets = scanForSecrets([title, notes ?? ""].join("\n"));
+          if (secrets.length > 0) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: textResult({ error: "Save blocked: secret patterns detected", secrets }, true),
+            };
+          }
           const task = await upsertTask(env, {
             id: asString(args.id),
             title,
             status: isTaskStatus(args.status) ? args.status : undefined,
-            notes: asString(args.notes),
+            notes,
             project: asString(args.project),
             tags: asStringArray(args.tags),
             sourceAgent: asString(args.sourceAgent) || "mcp",

@@ -2,6 +2,9 @@ import { Hono, type MiddlewareHandler } from "hono";
 import { cors } from "hono/cors";
 import { extractBearerToken, timingSafeEqualStrings } from "./auth";
 import {
+  VaultConflictError,
+  VaultInputError,
+  VaultStorageError,
   createMemory,
   deleteMemory,
   deleteTask,
@@ -11,9 +14,11 @@ import {
   listMemories,
   listTasks,
   listVaultItems,
+  normalizeSlug,
   recordSyncEvent,
   upsertTask,
   upsertVaultItem,
+  validateTargetPath,
   type TaskStatus,
   type VaultEnv,
   type VaultItemKind,
@@ -124,6 +129,8 @@ export function createApp() {
       tags?: string[];
       sourceDevice?: string;
       allowSecrets?: boolean;
+      expectedSha256?: string;
+      force?: boolean;
     }>();
 
     if (typeof body.content !== "string") {
@@ -148,6 +155,8 @@ export function createApp() {
       targetPath: body.targetPath,
       tags: body.tags,
       sourceDevice: body.sourceDevice,
+      expectedSha256: body.expectedSha256,
+      force: body.force,
     });
     return c.json(result);
   });
@@ -165,6 +174,7 @@ export function createApp() {
     const body = await c.req.json<{
       device?: string;
       allowSecrets?: boolean;
+      force?: boolean;
       items?: Array<{
         kind: VaultItemKind;
         slug: string;
@@ -172,6 +182,7 @@ export function createApp() {
         content: string;
         targetPath?: string;
         tags?: string[];
+        expectedSha256?: string;
       }>;
     }>();
 
@@ -180,15 +191,44 @@ export function createApp() {
       return c.json({ error: "items array is required" }, 400);
     }
 
-    const device = body.device?.trim() || "cli";
-    const blocked: Array<{ slug: string; secrets: ReturnType<typeof scanForSecrets> }> = [];
-    const results: Array<{ slug: string; kind: VaultItemKind; version: number; unchanged: boolean }> = [];
-
+    // Validate the entire batch before writing any item to R2/D1.
+    const validated: Array<{
+      kind: VaultItemKind;
+      slug: string;
+      title?: string;
+      content: string;
+      targetPath: string;
+      tags?: string[];
+      expectedSha256?: string;
+    }> = [];
     for (const entry of items) {
-      const kind = parseKind(entry.kind);
-      if (!kind || typeof entry.slug !== "string" || typeof entry.content !== "string") {
+      const kind = parseKind(entry?.kind);
+      if (!kind || typeof entry.slug !== "string" || !normalizeSlug(entry.slug) || typeof entry.content !== "string") {
         return c.json({ error: "Each item requires valid kind, slug, and content" }, 400);
       }
+      const targetPath = validateTargetPath(entry.targetPath);
+      validated.push({
+        kind,
+        slug: entry.slug,
+        title: entry.title,
+        content: entry.content,
+        targetPath,
+        tags: entry.tags,
+        expectedSha256: entry.expectedSha256,
+      });
+    }
+
+    const device = body.device?.trim() || "cli";
+    const blocked: Array<{ slug: string; secrets: ReturnType<typeof scanForSecrets> }> = [];
+    const conflicts: Array<{
+      slug: string;
+      kind: VaultItemKind;
+      currentSha256: string;
+      currentVersion: number;
+    }> = [];
+    const results: Array<{ slug: string; kind: VaultItemKind; version: number; unchanged: boolean }> = [];
+
+    for (const entry of validated) {
       if (!body.allowSecrets) {
         const secrets = scanForSecrets(entry.content);
         if (secrets.length > 0) {
@@ -196,21 +236,36 @@ export function createApp() {
           continue;
         }
       }
-      const saved = await upsertVaultItem(c.env as VaultEnv, {
-        kind,
-        slug: entry.slug,
-        title: entry.title,
-        content: entry.content,
-        targetPath: entry.targetPath,
-        tags: entry.tags,
-        sourceDevice: device,
-      });
-      results.push({
-        slug: saved.item.slug,
-        kind: saved.item.kind,
-        version: saved.item.version,
-        unchanged: saved.unchanged,
-      });
+      try {
+        const saved = await upsertVaultItem(c.env as VaultEnv, {
+          kind: entry.kind,
+          slug: entry.slug,
+          title: entry.title,
+          content: entry.content,
+          targetPath: entry.targetPath,
+          tags: entry.tags,
+          sourceDevice: device,
+          expectedSha256: entry.expectedSha256,
+          force: Boolean(body.force),
+        });
+        results.push({
+          slug: saved.item.slug,
+          kind: saved.item.kind,
+          version: saved.item.version,
+          unchanged: saved.unchanged,
+        });
+      } catch (err) {
+        if (err instanceof VaultConflictError) {
+          conflicts.push({
+            slug: err.slug,
+            kind: err.kind,
+            currentSha256: err.currentSha256,
+            currentVersion: err.currentVersion,
+          });
+          continue;
+        }
+        throw err;
+      }
     }
 
     const updatedCount = results.filter((r) => !r.unchanged).length;
@@ -218,7 +273,7 @@ export function createApp() {
       c.env as VaultEnv,
       device,
       "push",
-      `updated=${updatedCount}, unchanged=${results.length - updatedCount}, blocked=${blocked.length}`,
+      `updated=${updatedCount}, unchanged=${results.length - updatedCount}, blocked=${blocked.length}, conflicts=${conflicts.length}`,
     );
 
     console.log(
@@ -228,10 +283,11 @@ export function createApp() {
         updatedCount,
         unchangedCount: results.length - updatedCount,
         blockedCount: blocked.length,
+        conflictCount: conflicts.length,
       }),
     );
 
-    return c.json({ results, blocked });
+    return c.json({ results, blocked, conflicts });
   });
 
   app.get("/api/memories", async (c) => {
@@ -299,9 +355,19 @@ export function createApp() {
       project?: string;
       tags?: string[];
       sourceAgent?: string;
+      allowSecrets?: boolean;
     }>();
     if (!body.title?.trim()) {
       return c.json({ error: "title is required" }, 400);
+    }
+    if (!body.allowSecrets) {
+      const secrets = scanForSecrets([body.title, body.notes ?? ""].join("\n"));
+      if (secrets.length > 0) {
+        return c.json(
+          { error: "Save blocked: secret patterns detected", secrets },
+          422,
+        );
+      }
     }
     const task = await upsertTask(c.env as VaultEnv, {
       id: body.id,
@@ -331,6 +397,27 @@ export function createApp() {
   });
 
   app.onError((err, c) => {
+    if (err instanceof VaultInputError) {
+      return c.json({ error: err.message }, 400);
+    }
+    if (err instanceof VaultConflictError) {
+      return c.json(
+        {
+          error: err.message,
+          conflict: {
+            kind: err.kind,
+            slug: err.slug,
+            currentSha256: err.currentSha256,
+            currentVersion: err.currentVersion,
+          },
+        },
+        409,
+      );
+    }
+    if (err instanceof VaultStorageError) {
+      console.error(JSON.stringify({ event: "storage_error", message: err.message }));
+      return c.json({ error: err.message }, 502);
+    }
     console.error(JSON.stringify({ event: "unhandled_error", message: err.message }));
     return c.json({ error: "Internal server error" }, 500);
   });

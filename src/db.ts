@@ -3,6 +3,70 @@ import { sha256Hex } from "./auth";
 export type VaultItemKind = "skill" | "rule" | "knowledge";
 export type TaskStatus = "open" | "in_progress" | "done" | "cancelled";
 
+export class VaultInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VaultInputError";
+  }
+}
+
+export class VaultConflictError extends Error {
+  readonly kind: VaultItemKind;
+  readonly slug: string;
+  readonly currentSha256: string;
+  readonly currentVersion: number;
+
+  constructor(
+    kind: VaultItemKind,
+    slug: string,
+    currentSha256: string,
+    currentVersion: number,
+  ) {
+    super(`Conflict on ${kind}/${slug}: remote version ${currentVersion} differs from expected sha256`);
+    this.name = "VaultConflictError";
+    this.kind = kind;
+    this.slug = slug;
+    this.currentSha256 = currentSha256;
+    this.currentVersion = currentVersion;
+  }
+}
+
+export class VaultStorageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VaultStorageError";
+  }
+}
+
+const VALID_TASK_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export function validateTargetPath(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+  if (
+    trimmed.includes("\0") ||
+    trimmed.includes("\\") ||
+    !trimmed.startsWith("~/") ||
+    trimmed.slice(2).replace(/\/+/g, "").length === 0 ||
+    trimmed.split("/").some((seg) => seg === "..")
+  ) {
+    throw new VaultInputError(
+      "Invalid targetPath: must start with '~/' and must not contain '..', '\\\\', or null bytes",
+    );
+  }
+  return trimmed;
+}
+
+export function validateTaskId(id: string | undefined): string | undefined {
+  if (id === undefined || id === "") return undefined;
+  if (!VALID_TASK_ID.test(id)) {
+    throw new VaultInputError(
+      "Invalid task id: must match /^[a-zA-Z0-9_-]{1,64}$/",
+    );
+  }
+  return id;
+}
+
 export interface VaultItemMeta {
   id: string;
   kind: VaultItemKind;
@@ -168,7 +232,7 @@ function mapTaskRow(row: TaskRow): TaskRecord {
   };
 }
 
-function normalizeSlug(slug: string): string {
+export function normalizeSlug(slug: string): string {
   return slug
     .trim()
     .replace(/^\/+/, "")
@@ -220,7 +284,12 @@ export async function getVaultItem(
 
   if (!row) return null;
   const obj = await env.VAULT_BUCKET.get(row.r2_key);
-  const content = obj ? await obj.text() : row.preview;
+  if (!obj) {
+    throw new VaultStorageError(
+      `Missing blob in R2 for ${kind}/${cleanSlug} (${row.r2_key})`,
+    );
+  }
+  const content = await obj.text();
 
   return {
     ...mapItemRow(row),
@@ -238,11 +307,13 @@ export async function upsertVaultItem(
     targetPath?: string;
     tags?: string[];
     sourceDevice?: string;
+    expectedSha256?: string;
+    force?: boolean;
   },
 ): Promise<{ item: VaultItemMeta; unchanged: boolean }> {
   const cleanSlug = normalizeSlug(input.slug);
   if (!cleanSlug) {
-    throw new Error("slug is required");
+    throw new VaultInputError("slug is required");
   }
 
   const now = new Date().toISOString();
@@ -252,7 +323,7 @@ export async function upsertVaultItem(
   const preview = input.content.slice(0, 600);
   const tagsJson = JSON.stringify(input.tags ?? []);
   const title = input.title?.trim() || cleanSlug;
-  const targetPath = input.targetPath?.trim() || "";
+  const targetPath = validateTargetPath(input.targetPath);
   const sourceDevice = input.sourceDevice?.trim() || "web";
 
   const existing = await env.VAULT_DB.prepare(
@@ -260,6 +331,21 @@ export async function upsertVaultItem(
   )
     .bind(input.kind, cleanSlug)
     .first<VaultItemRow>();
+
+  if (
+    existing &&
+    !input.force &&
+    input.expectedSha256 !== undefined &&
+    existing.sha256 !== input.expectedSha256 &&
+    existing.sha256 !== digest
+  ) {
+    throw new VaultConflictError(
+      input.kind,
+      cleanSlug,
+      existing.sha256,
+      existing.version,
+    );
+  }
 
   if (existing && existing.sha256 === digest && existing.target_path === targetPath) {
     return { item: mapItemRow(existing), unchanged: true };
@@ -497,6 +583,7 @@ export async function upsertTask(
     sourceAgent?: string;
   },
 ): Promise<TaskRecord> {
+  const validatedId = validateTaskId(input.id);
   const now = new Date().toISOString();
   const status: TaskStatus = input.status ?? "open";
   const notes = input.notes ?? "";
@@ -504,9 +591,9 @@ export async function upsertTask(
   const tags = input.tags ?? [];
   const sourceAgent = input.sourceAgent?.trim() || "manual";
 
-  if (input.id) {
+  if (validatedId) {
     const existing = await env.VAULT_DB.prepare("SELECT * FROM tasks WHERE id = ?")
-      .bind(input.id)
+      .bind(validatedId)
       .first<TaskRow>();
     if (existing) {
       await env.VAULT_DB.prepare(
@@ -521,7 +608,7 @@ export async function upsertTask(
           JSON.stringify(tags),
           sourceAgent,
           now,
-          input.id,
+          validatedId,
         )
         .run();
 
@@ -539,7 +626,7 @@ export async function upsertTask(
     }
   }
 
-  const id = input.id || crypto.randomUUID();
+  const id = validatedId || crypto.randomUUID();
   await env.VAULT_DB.prepare(
     `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,

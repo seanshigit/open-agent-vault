@@ -3,8 +3,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const CONFIG_PATH = path.join(os.homedir(), ".open-agent-vault.json");
+const STATE_PATH = path.join(os.homedir(), ".open-agent-vault-state.json");
 
 const DEFAULT_RULE_FILES = [
   { slug: "codex/AGENTS.md", targetPath: "~/.codex/AGENTS.md" },
@@ -14,9 +16,83 @@ const DEFAULT_RULE_FILES = [
 
 const DEFAULT_SKILL_ROOTS = ["~/.agents/skills"];
 
-function expandHome(p) {
-  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+function expandHome(p, homeDir = os.homedir()) {
+  if (p.startsWith("~/")) return path.join(homeDir, p.slice(2));
   return path.resolve(p);
+}
+
+function resolveCanonicalPath(targetAbs) {
+  const parts = [];
+  let cur = path.resolve(targetAbs);
+  while (true) {
+    try {
+      fs.lstatSync(cur);
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        const parent = path.dirname(cur);
+        if (parent === cur) return path.resolve(targetAbs);
+        parts.push(path.basename(cur));
+        cur = parent;
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+export function resolveAllowedPullTarget(targetPath, cfg, homeDir = os.homedir()) {
+  if (
+    typeof targetPath !== "string" ||
+    !targetPath.startsWith("~/") ||
+    targetPath.includes("\0") ||
+    targetPath.includes("\\") ||
+    targetPath.split("/").some((seg) => seg === "..")
+  ) {
+    return null;
+  }
+
+  const candidateAbs = expandHome(targetPath, homeDir);
+  const candidateReal = resolveCanonicalPath(candidateAbs);
+  if (!candidateReal) return null;
+
+  const exactAllowlist = [
+    ...(cfg.rules || DEFAULT_RULE_FILES),
+    ...(cfg.knowledge || []),
+  ];
+  for (const entry of exactAllowlist) {
+    if (!entry?.targetPath) continue;
+    const allowedReal = resolveCanonicalPath(expandHome(entry.targetPath, homeDir));
+    if (allowedReal && candidateReal === allowedReal) {
+      return candidateReal;
+    }
+  }
+
+  for (const root of cfg.skillRoots || DEFAULT_SKILL_ROOTS) {
+    const rootReal = resolveCanonicalPath(expandHome(root, homeDir));
+    if (!rootReal) continue;
+    const rel = path.relative(rootReal, candidateReal);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return candidateReal;
+    }
+  }
+
+  return null;
+}
+
+function loadSyncState() {
+  if (!fs.existsSync(STATE_PATH)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSyncState(state) {
+  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
 }
 
 function sha256(text) {
@@ -173,6 +249,7 @@ async function cmdStatus() {
 
 async function cmdPush(flags) {
   const cfg = loadConfig();
+  const state = loadSyncState();
   const local = discoverLocalAssets(cfg);
   if (local.length === 0) {
     console.log("No local skills, rules, or knowledge files found.");
@@ -184,25 +261,39 @@ async function cmdPush(flags) {
   const changed = local.filter((a) => remoteMap.get(`${a.kind}:${a.slug}`) !== a.sha256);
 
   if (changed.length === 0 && !flags.force) {
+    for (const a of local) {
+      state[`${a.kind}:${a.slug}`] = a.sha256;
+    }
+    saveSyncState(state);
     console.log(`All ${local.length} assets are already up to date.`);
     return;
   }
 
   const batch = flags.force ? local : changed;
+  const localShaMap = new Map(batch.map((a) => [`${a.kind}:${a.slug}`, a.sha256]));
   const res = await apiRequest(cfg, "/api/sync/push", {
     method: "POST",
     body: JSON.stringify({
       device: cfg.device || os.hostname(),
       allowSecrets: Boolean(flags["allow-secrets"]),
+      force: Boolean(flags.force),
       items: batch.map(({ kind, slug, title, content, targetPath }) => ({
         kind,
         slug,
         title,
         content,
         targetPath,
+        expectedSha256: flags.force ? undefined : (state[`${kind}:${slug}`] ?? ""),
       })),
     }),
   });
+
+  for (const r of res.results || []) {
+    const key = `${r.kind}:${r.slug}`;
+    const sha = localShaMap.get(key);
+    if (sha) state[key] = sha;
+  }
+  saveSyncState(state);
 
   const updated = res.results.filter((r) => !r.unchanged).length;
   console.log(`Pushed ${updated} updated, ${res.results.length - updated} unchanged.`);
@@ -212,24 +303,54 @@ async function cmdPush(flags) {
       console.warn(`  - ${b.slug}: ${b.secrets.map((s) => `${s.rule}@L${s.line}`).join(", ")}`);
     }
   }
+  if (res.conflicts?.length) {
+    console.error(`Conflicts detected on ${res.conflicts.length} file(s) (remote changed since last sync):`);
+    for (const c of res.conflicts) {
+      console.error(
+        `  - ${c.kind}/${c.slug} (remote v${c.currentVersion}, sha ${c.currentSha256.slice(0, 12)}). Run 'oav pull' or 'oav push --force'.`,
+      );
+    }
+    process.exit(1);
+  }
 }
 
 async function cmdPull(flags) {
   const cfg = loadConfig();
+  const state = loadSyncState();
   const { items } = await apiRequest(cfg, "/api/items?limit=500");
   let written = 0;
   let skipped = 0;
+  let conflicts = 0;
+  let blocked = 0;
 
   for (const meta of items) {
     if (!meta.targetPath) {
       skipped += 1;
       continue;
     }
-    const abs = expandHome(meta.targetPath);
+    const abs = resolveAllowedPullTarget(meta.targetPath, cfg);
+    if (!abs) {
+      blocked += 1;
+      console.warn(
+        `  [blocked] Refusing unsafe or unconfigured targetPath for ${meta.kind}/${meta.slug}: ${meta.targetPath}`,
+      );
+      continue;
+    }
+
+    const key = `${meta.kind}:${meta.slug}`;
     if (fs.existsSync(abs)) {
       const current = fs.readFileSync(abs, "utf8");
-      if (sha256(current) === meta.sha256) {
+      const localSha = sha256(current);
+      if (localSha === meta.sha256) {
+        state[key] = meta.sha256;
         skipped += 1;
+        continue;
+      }
+      if (!flags.force && localSha !== state[key]) {
+        conflicts += 1;
+        console.error(
+          `  [conflict] Local edits at ${meta.targetPath} (${meta.kind}/${meta.slug}) would be overwritten. Skipping (use --force to overwrite).`,
+        );
         continue;
       }
       if (!flags["no-backup"]) {
@@ -244,11 +365,18 @@ async function cmdPull(flags) {
       `/api/items/${meta.kind}/${encodeURIComponent(meta.slug)}`,
     );
     fs.writeFileSync(abs, item.content, "utf8");
+    state[key] = meta.sha256;
     written += 1;
     console.log(`  [pulled] ${meta.kind}/${meta.slug} -> ${meta.targetPath}`);
   }
 
-  console.log(`\nPull complete: ${written} written, ${skipped} skipped.`);
+  saveSyncState(state);
+  console.log(
+    `\nPull complete: ${written} written, ${skipped} skipped${conflicts ? `, ${conflicts} conflict(s)` : ""}${blocked ? `, ${blocked} blocked` : ""}.`,
+  );
+  if (conflicts > 0) {
+    process.exit(1);
+  }
 }
 
 async function cmdMemory(sub, rest, flags) {
@@ -329,7 +457,7 @@ Commands:
   oav init --url <worker-url> --token <api-key>   Configure vault connection
   oav status                                       Compare local skills/rules with cloud
   oav push [--force] [--allow-secrets]             Upload changed local skills & rules
-  oav pull [--no-backup]                           Restore cloud skills & rules locally
+  oav pull [--force] [--no-backup]                 Restore cloud skills & rules locally
   oav memory add "<text>" [--category habit]       Save a habit or preference
   oav memory list [query]                          Search cloud memories
   oav task add "<title>" [--status done] [--notes] Log a task record
@@ -337,7 +465,13 @@ Commands:
   }
 }
 
-main().catch((err) => {
-  console.error(`Error: ${err.message}`);
-  process.exit(1);
-});
+const isMain =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+
+if (isMain) {
+  main().catch((err) => {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  });
+}

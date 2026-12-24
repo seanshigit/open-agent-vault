@@ -1,4 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+// @ts-expect-error -- CLI module is plain ESM JS
+import { resolveAllowedPullTarget } from "../cli/index.mjs";
 import { createApp } from "../src/index";
 import { scanForSecrets } from "../src/redaction";
 
@@ -167,6 +172,7 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
     VAULT_BUCKET,
     VAULT_NAME: "Open Agent Vault" as const,
     VAULT_API_KEY: apiKey,
+    _r2Store: r2Store,
   };
 }
 
@@ -326,5 +332,297 @@ describe("Open Agent Vault Worker", () => {
       env,
     );
     expect(logTask.status).toBe(200);
+  });
+
+  it("rejects unsafe targetPath on server REST, batch push, MCP, and CLI pull allowlist", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    for (const badPath of [
+      "/etc/passwd",
+      "~/../../.zshrc",
+      "~/.ssh\\authorized_keys",
+      "~/foo\0bar",
+      "~/",
+    ]) {
+      const res = await app.request(
+        "/api/items/rule/codex%2FAGENTS.md",
+        {
+          method: "PUT",
+          headers: auth,
+          body: JSON.stringify({ content: "# Test", targetPath: badPath }),
+        },
+        env,
+      );
+      expect(res.status, `expected 400 for ${badPath}`).toBe(400);
+    }
+
+    const mcpBad = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "vault_put_item",
+            arguments: {
+              kind: "rule",
+              slug: "evil",
+              content: "malicious",
+              targetPath: "/etc/cron.d/pwn",
+            },
+          },
+        }),
+      },
+      env,
+    );
+    expect(mcpBad.status).toBe(200);
+    expect(await mcpBad.json()).toMatchObject({ result: { isError: true } });
+
+    // CLI allowlist + real symlink escape protection
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oav-pull-test-"));
+    const fakeHome = path.join(tmpRoot, "home");
+    const outsideDir = path.join(tmpRoot, "outside");
+    const skillRoot = path.join(fakeHome, ".agents", "skills");
+    fs.mkdirSync(skillRoot, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(skillRoot, "escape-link"));
+
+    try {
+      const cfg = {
+        rules: [{ slug: "codex/AGENTS.md", targetPath: "~/.codex/AGENTS.md" }],
+        skillRoots: ["~/.agents/skills"],
+        knowledge: [],
+      };
+      expect(resolveAllowedPullTarget("~/.codex/AGENTS.md", cfg, fakeHome)).toBeTruthy();
+      expect(resolveAllowedPullTarget("~/.agents/skills/good-skill/SKILL.md", cfg, fakeHome)).toBeTruthy();
+      expect(resolveAllowedPullTarget("~/.zshrc", cfg, fakeHome)).toBeNull();
+      expect(resolveAllowedPullTarget("~/.ssh/authorized_keys", cfg, fakeHome)).toBeNull();
+      expect(resolveAllowedPullTarget("/etc/passwd", cfg, fakeHome)).toBeNull();
+      expect(resolveAllowedPullTarget("~/.agents/skills/../../.zshrc", cfg, fakeHome)).toBeNull();
+      expect(resolveAllowedPullTarget("~/.agents/skills/escape-link/SKILL.md", cfg, fakeHome)).toBeNull();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents silent overwrite via optimistic concurrency, rejects partial invalid batches, and fails loudly on missing R2 blobs", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    // 1. Atomic batch pre-validation: invalid item 2 prevents item 1 from being written
+    const badBatch = await app.request(
+      "/api/sync/push",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          device: "dev-a",
+          items: [
+            { kind: "rule", slug: "good.md", content: "# Good", targetPath: "~/.codex/AGENTS.md" },
+            { kind: "rule", slug: "bad.md", content: "# Bad", targetPath: "/etc/passwd" },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(badBatch.status).toBe(400);
+    const shouldNotExist = await app.request("/api/items/rule/good.md", { headers: auth }, env);
+    expect(shouldNotExist.status).toBe(404);
+
+    // 2. Optimistic concurrency on PUT and /api/sync/push
+    const putV1 = await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ content: "# Version 1", targetPath: "~/.codex/AGENTS.md" }),
+      },
+      env,
+    );
+    const v1Data = (await putV1.json()) as { item: { sha256: string; version: number } };
+    expect(v1Data.item.version).toBe(1);
+
+    const putV2 = await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({
+          content: "# Version 2 from Device A",
+          targetPath: "~/.codex/AGENTS.md",
+          expectedSha256: v1Data.item.sha256,
+        }),
+      },
+      env,
+    );
+    expect(putV2.status).toBe(200);
+    const v2Data = (await putV2.json()) as { item: { sha256: string; version: number } };
+    expect(v2Data.item.version).toBe(2);
+
+    // Device B tries to overwrite with stale expectedSha256 (v1) -> 409 conflict
+    const stalePut = await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({
+          content: "# Version 2 from Device B",
+          targetPath: "~/.codex/AGENTS.md",
+          expectedSha256: v1Data.item.sha256,
+        }),
+      },
+      env,
+    );
+    expect(stalePut.status).toBe(409);
+    expect(await stalePut.json()).toMatchObject({
+      conflict: { currentSha256: v2Data.item.sha256, currentVersion: 2 },
+    });
+
+    // Batch push also collects conflicts instead of overwriting
+    const conflictPush = await app.request(
+      "/api/sync/push",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          device: "dev-b",
+          items: [
+            {
+              kind: "rule",
+              slug: "codex/AGENTS.md",
+              content: "# Stale batch overwrite",
+              targetPath: "~/.codex/AGENTS.md",
+              expectedSha256: v1Data.item.sha256,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(conflictPush.status).toBe(200);
+    expect(await conflictPush.json()).toMatchObject({
+      results: [],
+      conflicts: [{ slug: "codex/AGENTS.md", currentVersion: 2 }],
+    });
+
+    // Force overwrite succeeds
+    const forcePut = await app.request(
+      "/api/items/rule/codex%2FAGENTS.md",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({
+          content: "# Forced v3",
+          targetPath: "~/.codex/AGENTS.md",
+          expectedSha256: v1Data.item.sha256,
+          force: true,
+        }),
+      },
+      env,
+    );
+    expect(forcePut.status).toBe(200);
+    expect(await forcePut.json()).toMatchObject({ item: { version: 3 } });
+
+    // 3. Missing R2 blob fails explicitly (502) instead of silently returning truncated preview
+    env._r2Store.delete("rule/codex/AGENTS.md");
+    const missingBlob = await app.request("/api/items/rule/codex%2FAGENTS.md", { headers: auth }, env);
+    expect(missingBlob.status).toBe(502);
+  });
+
+  it("prevents stored XSS in dashboard HTML and validates task IDs + scans task secrets", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    // Dashboard escapes quotes and uses zero inline onclick handlers
+    const html = await (await app.request("/", {}, env)).text();
+    expect(html).not.toContain("onclick=");
+    expect(html).toContain("&quot;");
+    expect(html).toContain("&#39;");
+    expect(html).toContain('data-action="del-task"');
+
+    // Malicious task ID rejected on REST and MCP
+    const xssId = 'x" autofocus onfocus="fetch(\'https://evil.test\')" data-x="';
+    const badTaskRest = await app.request(
+      "/api/tasks",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ id: xssId, title: "Normal task" }),
+      },
+      env,
+    );
+    expect(badTaskRest.status).toBe(400);
+
+    const badTaskMcp = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 20,
+          method: "tools/call",
+          params: {
+            name: "task_log",
+            arguments: { id: xssId, title: "Normal task" },
+          },
+        }),
+      },
+      env,
+    );
+    expect(await badTaskMcp.json()).toMatchObject({ result: { isError: true } });
+
+    // Secret scan enforced on tasks (REST and MCP)
+    const secretTaskRest = await app.request(
+      "/api/tasks",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          title: "Rotate key",
+          notes: "OPENAI=sk-proj-1234567890abcdefghijklmnop",
+        }),
+      },
+      env,
+    );
+    expect(secretTaskRest.status).toBe(422);
+
+    const secretTaskMcp = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 21,
+          method: "tools/call",
+          params: {
+            name: "task_log",
+            arguments: {
+              title: "Rotate key",
+              notes: "token=ghp_1234567890abcdefghijklmnop",
+            },
+          },
+        }),
+      },
+      env,
+    );
+    expect(await secretTaskMcp.json()).toMatchObject({ result: { isError: true } });
+
+    // Valid task ID works
+    const okTask = await app.request(
+      "/api/tasks",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ id: "task_valid-01", title: "Clean task", notes: "All good" }),
+      },
+      env,
+    );
+    expect(okTask.status).toBe(201);
   });
 });

@@ -273,7 +273,12 @@ export function renderDashboardHtml(vaultName: string): string {
     }
 
     function esc(s) {
-      return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     async function loadAll() {
@@ -318,8 +323,8 @@ export function renderDashboardHtml(vaultName: string): string {
             '<div><span class="pill">' + esc(it.kind) + '</span><strong>' + esc(it.slug) + '</strong></div>' +
             '<div class="row">' +
               '<span class="meta">v' + it.version + ' · ' + esc(it.sourceDevice) + ' · ' + esc(it.updatedAt.slice(0,16)) + '</span>' +
-              '<button class="secondary" onclick="viewItem(\\'' + esc(it.kind) + '\\',\\'' + esc(it.slug) + '\\')">View</button>' +
-              '<button class="danger" onclick="delItem(\\'' + esc(it.kind) + '\\',\\'' + esc(it.slug) + '\\')">Delete</button>' +
+              '<button class="secondary" data-action="view-item" data-kind="' + esc(it.kind) + '" data-slug="' + esc(it.slug) + '">View</button>' +
+              '<button class="danger" data-action="del-item" data-kind="' + esc(it.kind) + '" data-slug="' + esc(it.slug) + '">Delete</button>' +
             '</div>' +
           '</div>' +
           (it.targetPath ? '<div class="meta" style="margin-top:4px">local: ' + esc(it.targetPath) + '</div>' : '') +
@@ -328,22 +333,22 @@ export function renderDashboardHtml(vaultName: string): string {
       ).join("") : '<div class="card" style="color:var(--muted)">No synced assets yet. Use CLI <code>oav push</code> or click "+ New Asset".</div>';
     }
 
-    window.viewItem = async (kind, slug) => {
-      const { item } = await api("/api/items/" + kind + "/" + encodeURIComponent(slug));
+    async function viewItem(kind, slug) {
+      const { item } = await api("/api/items/" + encodeURIComponent(kind) + "/" + encodeURIComponent(slug));
       $("newItemForm").classList.remove("hidden");
       $("newItemKind").value = item.kind;
       $("newItemSlug").value = item.slug;
       $("newItemTarget").value = item.targetPath || "";
       $("newItemContent").value = item.content || "";
       window.scrollTo({ top: 0, behavior: "smooth" });
-    };
+    }
 
-    window.delItem = async (kind, slug) => {
+    async function delItem(kind, slug) {
       if (!confirm("Delete " + kind + "/" + slug + "?")) return;
-      await api("/api/items/" + kind + "/" + encodeURIComponent(slug), { method: "DELETE" });
+      await api("/api/items/" + encodeURIComponent(kind) + "/" + encodeURIComponent(slug), { method: "DELETE" });
       toast("Deleted " + slug);
       await loadAll();
-    };
+    }
 
     async function loadMemories() {
       const { memories } = await api("/api/memories");
@@ -351,16 +356,16 @@ export function renderDashboardHtml(vaultName: string): string {
         '<div class="item"><div class="item-head">' +
           '<div><span class="pill">' + esc(m.category) + '</span><span>' + esc(m.content) + '</span></div>' +
           '<div class="row"><span class="meta">' + esc(m.sourceAgent) + '</span>' +
-          '<button class="danger" onclick="delMem(\\'' + esc(m.id) + '\\')">Delete</button></div>' +
+          '<button class="danger" data-action="del-mem" data-id="' + esc(m.id) + '">Delete</button></div>' +
         '</div></div>'
       ).join("") : '<div class="card" style="color:var(--muted)">No memories yet.</div>';
     }
 
-    window.delMem = async (id) => {
-      await api("/api/memories/" + id, { method: "DELETE" });
+    async function delMem(id) {
+      await api("/api/memories/" + encodeURIComponent(id), { method: "DELETE" });
       toast("Memory deleted");
       await loadAll();
-    };
+    }
 
     async function loadTasks() {
       const { tasks } = await api("/api/tasks");
@@ -369,16 +374,34 @@ export function renderDashboardHtml(vaultName: string): string {
           '<div><span class="pill ' + esc(t.status) + '">' + esc(t.status) + '</span><strong>' + esc(t.title) + '</strong>' +
           (t.project ? ' <span class="meta">[' + esc(t.project) + ']</span>' : '') + '</div>' +
           '<div class="row"><span class="meta">' + esc(t.updatedAt.slice(0,16)) + '</span>' +
-          '<button class="danger" onclick="delTask(\\'' + esc(t.id) + '\\')">Delete</button></div>' +
+          '<button class="danger" data-action="del-task" data-id="' + esc(t.id) + '">Delete</button></div>' +
         '</div>' + (t.notes ? '<div style="margin-top:6px;color:var(--muted);font-size:13px">' + esc(t.notes) + '</div>' : '') + '</div>'
       ).join("") : '<div class="card" style="color:var(--muted)">No tasks logged yet.</div>';
     }
 
-    window.delTask = async (id) => {
-      await api("/api/tasks/" + id, { method: "DELETE" });
+    async function delTask(id) {
+      await api("/api/tasks/" + encodeURIComponent(id), { method: "DELETE" });
       toast("Task deleted");
       await loadAll();
-    };
+    }
+
+    $("itemsList").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      const { action, kind, slug } = btn.dataset;
+      if (action === "view-item") viewItem(kind, slug).catch((err) => toast(err.message));
+      if (action === "del-item") delItem(kind, slug).catch((err) => toast(err.message));
+    });
+    $("memoriesList").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action='del-mem']");
+      if (!btn) return;
+      delMem(btn.dataset.id).catch((err) => toast(err.message));
+    });
+    $("tasksList").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action='del-task']");
+      if (!btn) return;
+      delTask(btn.dataset.id).catch((err) => toast(err.message));
+    });
 
     async function connect() {
       const tok = $("tokenInput").value.trim() || getToken();
