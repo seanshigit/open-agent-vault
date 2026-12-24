@@ -214,6 +214,26 @@ const SCHEMA_STATEMENTS = [
     PRIMARY KEY (project_slug, rel_path)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_project_files_slug ON project_files (project_slug, rel_path)`,
+  `CREATE TABLE IF NOT EXISTS contexts (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    source_agent TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '[]',
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    r2_key TEXT NOT NULL,
+    preview TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    share_token_hash TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_contexts_updated ON contexts (updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_contexts_project_updated ON contexts (project, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_contexts_share_token ON contexts (share_token_hash)`,
 ] as const;
 
 const schemaReady = new WeakMap<D1Database, Promise<void>>();
@@ -892,14 +912,16 @@ export async function getVaultSummary(env: VaultEnv): Promise<{
     memories: number;
     tasks: number;
     projects: number;
+    contexts: number;
   };
   recentSyncs: SyncEventRecord[];
 }> {
-  const [itemCounts, memCount, taskCount, projCount, syncRows] = await env.VAULT_DB.batch([
+  const [itemCounts, memCount, taskCount, projCount, ctxCount, syncRows] = await env.VAULT_DB.batch([
     env.VAULT_DB.prepare("SELECT kind, COUNT(*) as count FROM vault_items GROUP BY kind"),
     env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM memories"),
     env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM tasks"),
     env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM projects"),
+    env.VAULT_DB.prepare("SELECT COUNT(*) as count FROM contexts"),
     env.VAULT_DB.prepare("SELECT * FROM sync_events ORDER BY created_at DESC LIMIT 10"),
   ]);
 
@@ -913,6 +935,7 @@ export async function getVaultSummary(env: VaultEnv): Promise<{
   const memTotal = ((memCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
   const taskTotal = ((taskCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
   const projTotal = ((projCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
+  const ctxTotal = ((ctxCount?.results?.[0] as { count: number } | undefined)?.count ?? 0);
 
   return {
     counts: {
@@ -922,6 +945,7 @@ export async function getVaultSummary(env: VaultEnv): Promise<{
       memories: Number(memTotal),
       tasks: Number(taskTotal),
       projects: Number(projTotal),
+      contexts: Number(ctxTotal),
     },
     recentSyncs: ((syncRows?.results ?? []) as SyncEventRow[]).map((r) => ({
       id: r.id,

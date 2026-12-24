@@ -223,7 +223,16 @@ node ./cli/index.mjs project list
 node ./cli/index.mjs project search "calculateQuantumSettlement" --project my-app
 node ./cli/index.mjs project get my-app src/billing.ts
 node ./cli/index.mjs project pull my-app ./restored-app [--force]
+
+# 通用 AI 上下文存储与跨 AI 共享（支持 MCP、只读分享链接 /c/:token、以及 iCloud/Google Drive/Obsidian 导出）
+node ./cli/index.mjs context save oav-handoff --file ./notes.md --title "Architecture Handoff" --project oav --share
+node ./cli/index.mjs context list
+node ./cli/index.mjs context get oav-handoff --raw | pbcopy
+node ./cli/index.mjs context share oav-handoff [--revoke]
+node ./cli/index.mjs context export ~/Library/Mobile\ Documents/com~apple~CloudDocs/AI-Contexts
 ```
+
+> **通用 AI 上下文（Universal AI Contexts）**：把任意对话背景、架构决策或工作进度存入 Cloudflare（D1 + R2），既可以让支持 MCP 的 Agent 直接通过 `context_save` / `context_list` / `context_get` 读写，也可以生成**可随时吊销的只读 Markdown 链接**（`GET /c/<token>`，自带 `no-store` + `noindex`，默认私有）直接丢给 ChatGPT / Gemini / Perplexity / Claude 网页版读取，还可以通过 `oav context export <dir>` 或 `--mirror-dir` 导出为标准 `.md` + `_INDEX.md` 到 iCloud / Google Drive / Dropbox / Obsidian。
 
 > **项目云盘与直接调用说明**：`oav project push` 会自动过滤 `.git`、`node_modules`、`dist`、`build`、`.wrangler`、`.env*`、lockfile、二进制文件（含空字节）与超过 256 KB 的大文件，并对剩余源码执行 `scanForSecrets()` 密钥拦截；服务端将正文存入 R2（`projects/<slug>/<relPath>`），同时在 D1 建立函数/类/标题符号索引。需要复用时，可通过 CLI（`oav project search` / `get` / `pull`）、Web 控制台的 **Projects** 标签页，或直接让 AI Agent 通过 MCP 工具检索并读取完整源码。`oav project pull` 强制校验规范路径与符号链接（含悬空软链），杜绝越权写盘。
 
@@ -245,7 +254,7 @@ node ./cli/index.mjs project pull my-app ./restored-app [--force]
 ```
 
 <details>
-<summary>查看已暴露的 10 个 MCP 工具与项目目录结构</summary>
+<summary>查看已暴露的 13 个 MCP 工具与项目目录结构</summary>
 
 | Tool | 说明 |
 | :--- | :--- |
@@ -259,6 +268,9 @@ node ./cli/index.mjs project pull my-app ./restored-app [--force]
 | `project_list` | 列出已归档到云盘的本地项目、文件数与元数据 |
 | `project_search` | 按符号名（函数/类/标题）、路径或代码关键词检索项目索引 |
 | `project_get_file` | 直接调用并读取指定云端项目文件的完整源码（R2 缺失显式返回错误） |
+| `context_save` | 保存、更新或追加通用 AI 工作上下文（强制密钥扫描） |
+| `context_list` | 按项目、来源 Agent 或关键词检索已保存的 AI 上下文 |
+| `context_get` | 直接召回完整上下文（默认返回带 YAML frontmatter 的 Markdown，也支持 JSON） |
 
 ```text
 open-agent-vault/
@@ -273,8 +285,9 @@ open-agent-vault/
 ├── cli/index.mjs               # 零依赖本地同步 CLI (oav)
 ├── migrations/
 │   ├── 0001_init.sql           # D1 基础表结构（vault_items / memories / tasks / sync_events）
-│   └── 0002_projects.sql       # D1 项目云盘与代码索引表（projects / project_files）
-├── src/                        # Hono Worker 源码（index / db / projects / mcp / redaction / auth / ui）
+│   ├── 0002_projects.sql       # D1 项目云盘与代码索引表（projects / project_files）
+│   └── 0003_contexts.sql       # D1 通用 AI 上下文与可吊销只读分享哈希表（contexts）
+├── src/                        # Hono Worker 源码（index / db / projects / contexts / mcp / redaction / auth / ui）
 ├── test/worker.test.ts         # Vitest 单元测试与安全/同步/并发回归测试
 └── wrangler.jsonc              # Cloudflare Workers / D1 / R2 自动配额配置
 ```

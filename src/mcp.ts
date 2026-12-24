@@ -1,4 +1,10 @@
 import {
+  formatContextMarkdown,
+  getContext,
+  listContexts,
+  upsertContext,
+} from "./contexts";
+import {
   createMemory,
   getVaultItem,
   isKind,
@@ -158,6 +164,49 @@ const MCP_TOOLS = [
       properties: {
         project: { type: "string", description: "Project slug" },
         path: { type: "string", description: "Relative file path inside the project" },
+      },
+    },
+  },
+  {
+    name: "context_save",
+    description: "Save, update, or append a universal AI working context or conversation handoff (blocks raw secrets).",
+    inputSchema: {
+      type: "object",
+      required: ["slug", "content"],
+      properties: {
+        slug: { type: "string", description: "Context identifier (e.g. oav-architecture-handoff)" },
+        content: { type: "string", description: "Context body in Markdown or plain text" },
+        title: { type: "string" },
+        summary: { type: "string" },
+        project: { type: "string" },
+        sourceAgent: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+        append: { type: "boolean", description: "Append to existing context instead of replacing" },
+      },
+    },
+  },
+  {
+    name: "context_list",
+    description: "List or search saved universal AI contexts across projects and agents.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        project: { type: "string" },
+        sourceAgent: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "context_get",
+    description: "Recall a saved universal AI context as ready-to-use Markdown (default) or JSON.",
+    inputSchema: {
+      type: "object",
+      required: ["slug"],
+      properties: {
+        slug: { type: "string" },
+        format: { type: "string", enum: ["markdown", "json"] },
       },
     },
   },
@@ -350,6 +399,53 @@ export async function handleMcpRequest(
             return { jsonrpc: "2.0", id, result: textResult("Project file not found", true) };
           }
           return { jsonrpc: "2.0", id, result: textResult(file) };
+        }
+
+        case "context_save": {
+          const slug = asString(args.slug);
+          const content = asString(args.content);
+          if (!slug || !content?.trim()) {
+            return { jsonrpc: "2.0", id, result: textResult("slug and content are required", true) };
+          }
+          const saved = await upsertContext(env, {
+            slug,
+            title: asString(args.title),
+            summary: asString(args.summary),
+            content,
+            append: Boolean(args.append),
+            project: asString(args.project),
+            sourceAgent: asString(args.sourceAgent) || "mcp",
+            tags: asStringArray(args.tags),
+            allowSecrets: false,
+          });
+          return { jsonrpc: "2.0", id, result: textResult(saved) };
+        }
+
+        case "context_list": {
+          const contexts = await listContexts(env, {
+            query: asString(args.query),
+            project: asString(args.project),
+            sourceAgent: asString(args.sourceAgent),
+            limit: asNumber(args.limit),
+          });
+          return { jsonrpc: "2.0", id, result: textResult({ contexts }) };
+        }
+
+        case "context_get": {
+          const slug = asString(args.slug);
+          if (!slug) {
+            return { jsonrpc: "2.0", id, result: textResult("slug is required", true) };
+          }
+          const ctx = await getContext(env, slug);
+          if (!ctx) {
+            return { jsonrpc: "2.0", id, result: textResult("Context not found", true) };
+          }
+          const fmt = asString(args.format) === "json" ? "json" : "markdown";
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: textResult(fmt === "json" ? ctx : formatContextMarkdown(ctx)),
+          };
         }
 
         default:

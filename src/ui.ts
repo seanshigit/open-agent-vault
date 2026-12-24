@@ -169,6 +169,7 @@ export function renderDashboardHtml(vaultName: string): string {
       <div class="tabs">
         <button class="tab active" data-tab="items">Skills / Rules / Knowledge</button>
         <button class="tab" data-tab="projects">Projects</button>
+        <button class="tab" data-tab="contexts">Contexts</button>
         <button class="tab" data-tab="memories">Memories & Habits</button>
         <button class="tab" data-tab="tasks">Tasks</button>
         <button class="tab" data-tab="connect">MCP & CLI Setup</button>
@@ -222,6 +223,39 @@ export function renderDashboardHtml(vaultName: string): string {
           <pre id="projFileContent"></pre>
         </div>
         <div id="projectsList"></div>
+      </div>
+
+      <div id="tab-contexts" class="hidden">
+        <div class="card">
+          <div class="row" style="margin-bottom:10px">
+            <input id="ctxQuery" placeholder="Search contexts by slug, title, summary..." style="flex:1;min-width:200px" />
+            <button id="ctxSearchBtn" class="secondary">Search</button>
+            <button id="toggleNewCtxBtn">+ Save Context</button>
+          </div>
+          <div id="newCtxForm" class="hidden" style="margin-top:12px;border-top:1px solid var(--border);padding-top:12px">
+            <div class="row" style="margin-bottom:8px">
+              <input id="ctxSlug" placeholder="slug (e.g. oav-handoff)" style="flex:1" />
+              <input id="ctxTitle" placeholder="title (optional)" style="flex:1" />
+              <input id="ctxProject" placeholder="project (optional)" style="flex:1" />
+            </div>
+            <input id="ctxSummary" placeholder="Short summary for quick AI recall (optional)" style="width:100%;margin-bottom:8px" />
+            <textarea id="ctxContent" placeholder="Paste conversation summary, architecture context, or working notes..."></textarea>
+            <div class="row" style="margin-top:8px">
+              <label style="font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px">
+                <input id="ctxAppend" type="checkbox" /> Append to existing
+              </label>
+              <button id="saveCtxBtn">Save Context</button>
+            </div>
+          </div>
+        </div>
+        <div id="ctxShareBox" class="card hidden">
+          <div class="item-head">
+            <strong>Read-Only AI Share URL (shown once — paste into ChatGPT / Gemini / Claude)</strong>
+            <button id="closeCtxShareBtn" class="secondary">Close</button>
+          </div>
+          <pre id="ctxShareUrl" style="margin-top:8px"></pre>
+        </div>
+        <div id="contextsList"></div>
       </div>
 
       <div id="tab-memories" class="hidden">
@@ -308,11 +342,12 @@ export function renderDashboardHtml(vaultName: string): string {
         ["Rules", c.rules],
         ["Knowledge", c.knowledge],
         ["Projects", c.projects ?? 0],
+        ["Contexts", c.contexts ?? 0],
         ["Memories", c.memories],
         ["Tasks", c.tasks],
       ].map(([l, n]) => '<div class="stat"><div class="label">' + l + '</div><div class="num">' + n + '</div></div>').join("");
 
-      await Promise.all([loadItems(), loadProjects(), loadMemories(), loadTasks()]);
+      await Promise.all([loadItems(), loadProjects(), loadContexts(), loadMemories(), loadTasks()]);
 
       const origin = location.origin;
       $("mcpSnippet").textContent = JSON.stringify({
@@ -465,6 +500,72 @@ export function renderDashboardHtml(vaultName: string): string {
       ).join("") : '<div class="meta">No matching indexed files.</div>';
     }
 
+    async function loadContexts() {
+      const q = $("ctxQuery").value.trim();
+      const qs = q ? "?q=" + encodeURIComponent(q) : "";
+      const { contexts } = await api("/api/contexts" + qs);
+      $("contextsList").innerHTML = contexts.length ? contexts.map((ctx) =>
+        '<div class="item">' +
+          '<div class="item-head">' +
+            '<div><span class="pill">' + esc(ctx.project || "general") + '</span><strong>' + esc(ctx.title) + '</strong> <span class="meta">(' + esc(ctx.slug) + ' · v' + ctx.version + ')</span>' +
+            (ctx.shared ? ' <span class="pill done">shared</span>' : '') + '</div>' +
+            '<div class="row">' +
+              '<button class="secondary" data-action="copy-ctx" data-slug="' + esc(ctx.slug) + '">Copy for Any AI</button>' +
+              '<button class="secondary" data-action="share-ctx" data-slug="' + esc(ctx.slug) + '">Share Link</button>' +
+              (ctx.shared ? '<button class="secondary" data-action="revoke-ctx" data-slug="' + esc(ctx.slug) + '">Revoke</button>' : '') +
+              '<button class="secondary" data-action="edit-ctx" data-slug="' + esc(ctx.slug) + '">Edit</button>' +
+              '<button class="danger" data-action="del-ctx" data-slug="' + esc(ctx.slug) + '">Delete</button>' +
+            '</div>' +
+          '</div>' +
+          (ctx.summary ? '<div style="margin-top:6px;color:var(--muted);font-size:13px">' + esc(ctx.summary) + '</div>' : '') +
+          '<pre style="margin-top:8px">' + esc(ctx.preview) + '</pre>' +
+        '</div>'
+      ).join("") : '<div class="card" style="color:var(--muted)">No saved AI contexts yet. Click "+ Save Context" or use <code>oav context save</code>.</div>';
+    }
+
+    async function copyContextForAi(slug) {
+      const res = await fetch("/api/contexts/" + encodeURIComponent(slug) + "?format=markdown", {
+        headers: { Authorization: "Bearer " + getToken() },
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const md = await res.text();
+      await navigator.clipboard.writeText(md);
+      toast("Copied Markdown context for " + slug);
+    }
+
+    async function shareContext(slug) {
+      const data = await api("/api/contexts/" + encodeURIComponent(slug) + "/share", { method: "POST" });
+      $("ctxShareUrl").textContent = location.origin + data.sharePath;
+      $("ctxShareBox").classList.remove("hidden");
+      toast("Generated read-only AI share link");
+      await loadContexts();
+    }
+
+    async function revokeContext(slug) {
+      await api("/api/contexts/" + encodeURIComponent(slug) + "/share", { method: "DELETE" });
+      toast("Revoked share link for " + slug);
+      await loadContexts();
+    }
+
+    async function editContext(slug) {
+      const { context } = await api("/api/contexts/" + encodeURIComponent(slug));
+      $("newCtxForm").classList.remove("hidden");
+      $("ctxSlug").value = context.slug;
+      $("ctxTitle").value = context.title || "";
+      $("ctxProject").value = context.project || "";
+      $("ctxSummary").value = context.summary || "";
+      $("ctxContent").value = context.content || "";
+      $("ctxAppend").checked = false;
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    async function delContext(slug) {
+      if (!confirm("Delete context " + slug + "?")) return;
+      await api("/api/contexts/" + encodeURIComponent(slug), { method: "DELETE" });
+      toast("Deleted context " + slug);
+      await loadAll();
+    }
+
     $("app").addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-action]");
       if (!btn) return;
@@ -476,7 +577,12 @@ export function renderDashboardHtml(vaultName: string): string {
         action === "del-task" ? delTask(id) :
         action === "view-proj" ? viewProjectFiles(project) :
         action === "del-proj" ? delProject(project) :
-        action === "view-proj-file" ? viewProjectFile(project, path) : null;
+        action === "view-proj-file" ? viewProjectFile(project, path) :
+        action === "copy-ctx" ? copyContextForAi(slug) :
+        action === "share-ctx" ? shareContext(slug) :
+        action === "revoke-ctx" ? revokeContext(slug) :
+        action === "edit-ctx" ? editContext(slug) :
+        action === "del-ctx" ? delContext(slug) : null;
       if (run) run.catch((err) => toast(err.message));
     });
 
@@ -503,6 +609,30 @@ export function renderDashboardHtml(vaultName: string): string {
     $("itemKindFilter").onchange = loadItems;
     $("projSearchBtn").onclick = () => searchProjects().catch((err) => toast(err.message));
     $("closeProjFileBtn").onclick = () => $("projFileViewer").classList.add("hidden");
+    $("ctxSearchBtn").onclick = () => loadContexts().catch((err) => toast(err.message));
+    $("toggleNewCtxBtn").onclick = () => $("newCtxForm").classList.toggle("hidden");
+    $("closeCtxShareBtn").onclick = () => $("ctxShareBox").classList.add("hidden");
+    $("saveCtxBtn").onclick = async () => {
+      const slug = $("ctxSlug").value.trim();
+      const content = $("ctxContent").value;
+      if (!slug || !content.trim()) return toast("Slug and content are required");
+      try {
+        await api("/api/contexts/" + encodeURIComponent(slug), {
+          method: "PUT",
+          body: JSON.stringify({
+            title: $("ctxTitle").value.trim() || undefined,
+            project: $("ctxProject").value.trim(),
+            summary: $("ctxSummary").value.trim(),
+            content,
+            append: $("ctxAppend").checked,
+            sourceAgent: "web",
+          }),
+        });
+        toast("Saved context " + slug);
+        $("newCtxForm").classList.add("hidden");
+        await loadAll();
+      } catch (e) { toast(e.message); }
+    };
     $("toggleNewItemBtn").onclick = () => $("newItemForm").classList.toggle("hidden");
 
     $("saveItemBtn").onclick = async () => {
@@ -562,7 +692,7 @@ export function renderDashboardHtml(vaultName: string): string {
         document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         const name = btn.dataset.tab;
-        ["items", "projects", "memories", "tasks", "connect"].forEach((t) => {
+        ["items", "projects", "contexts", "memories", "tasks", "connect"].forEach((t) => {
           $("tab-" + t).classList.toggle("hidden", t !== name);
         });
       };

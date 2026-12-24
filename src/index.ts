@@ -27,6 +27,17 @@ import {
   type VaultEnv,
   type VaultItemKind,
 } from "./db";
+import {
+  createContextShare,
+  deleteContext,
+  formatContextMarkdown,
+  getContext,
+  getSharedContextByToken,
+  isValidShareToken,
+  listContexts,
+  revokeContextShare,
+  upsertContext,
+} from "./contexts";
 import { handleMcpRequest } from "./mcp";
 import {
   deleteProject,
@@ -60,6 +71,26 @@ export function createApp() {
       service: c.env.VAULT_NAME || "open-agent-vault",
       version: "0.1.0",
       authConfigured: Boolean(c.env.VAULT_API_KEY),
+    });
+  });
+
+  // Public revocable read-only share endpoint for any web/CLI AI (ChatGPT, Gemini, Claude, curl).
+  app.get("/c/:token", async (c) => {
+    const token = c.req.param("token");
+    if (!isValidShareToken(token)) {
+      return c.json({ error: "Not found" }, 404);
+    }
+    await ensureSchema(c.env.VAULT_DB);
+    const ctx = await getSharedContextByToken(c.env as VaultEnv, token);
+    if (!ctx) return c.json({ error: "Not found" }, 404);
+
+    c.header("Cache-Control", "no-store");
+    c.header("X-Robots-Tag", "noindex, nofollow");
+    if (c.req.query("format") === "json") {
+      return c.json({ context: ctx });
+    }
+    return c.text(formatContextMarkdown(ctx), 200, {
+      "Content-Type": "text/markdown; charset=utf-8",
     });
   });
 
@@ -424,6 +455,78 @@ export function createApp() {
 
   app.delete("/api/projects/:slug", async (c) => {
     const deleted = await deleteProject(c.env as VaultEnv, c.req.param("slug"));
+    if (!deleted) return c.json({ error: "Not found" }, 404);
+    return c.json({ deleted: true });
+  });
+
+  app.get("/api/contexts", async (c) => {
+    const contexts = await listContexts(c.env as VaultEnv, {
+      query: c.req.query("q"),
+      project: c.req.query("project"),
+      sourceAgent: c.req.query("agent"),
+      limit: Number(c.req.query("limit") || 100),
+    });
+    return c.json({ contexts });
+  });
+
+  app.get("/api/contexts/:slug", async (c) => {
+    const ctx = await getContext(c.env as VaultEnv, c.req.param("slug"));
+    if (!ctx) return c.json({ error: "Not found" }, 404);
+    if (c.req.query("format") === "markdown") {
+      return c.text(formatContextMarkdown(ctx), 200, {
+        "Content-Type": "text/markdown; charset=utf-8",
+      });
+    }
+    return c.json({ context: ctx });
+  });
+
+  app.put("/api/contexts/:slug", async (c) => {
+    const body = await c.req.json<{
+      title?: string;
+      summary?: string;
+      content?: string;
+      append?: boolean;
+      project?: string;
+      sourceAgent?: string;
+      tags?: string[];
+      expectedSha256?: string;
+      force?: boolean;
+      allowSecrets?: boolean;
+    }>();
+
+    const result = await upsertContext(c.env as VaultEnv, {
+      slug: c.req.param("slug"),
+      title: body.title,
+      summary: body.summary,
+      content: body.content ?? "",
+      append: Boolean(body.append),
+      project: body.project,
+      sourceAgent: body.sourceAgent,
+      tags: body.tags,
+      expectedSha256: body.expectedSha256,
+      force: Boolean(body.force),
+      allowSecrets: Boolean(body.allowSecrets),
+    });
+    if (result.conflict) {
+      return c.json(result, 409);
+    }
+    return c.json(result);
+  });
+
+  app.post("/api/contexts/:slug/share", async (c) => {
+    const shared = await createContextShare(c.env as VaultEnv, c.req.param("slug"));
+    if (!shared) return c.json({ error: "Not found" }, 404);
+    return c.json({ ...shared, sharePath: `/c/${shared.token}` });
+  });
+
+  app.delete("/api/contexts/:slug/share", async (c) => {
+    const revoked = await revokeContextShare(c.env as VaultEnv, c.req.param("slug"));
+    if (!revoked) return c.json({ error: "Not found" }, 404);
+    return c.json({ revoked: true });
+  });
+
+  app.delete("/api/contexts/:slug", async (c) => {
+    const deleted = await deleteContext(c.env as VaultEnv, c.req.param("slug"));
     if (!deleted) return c.json({ error: "Not found" }, 404);
     return c.json({ deleted: true });
   });

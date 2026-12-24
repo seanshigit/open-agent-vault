@@ -711,6 +711,180 @@ async function cmdProject(sub, rest, flags) {
   throw new Error("Usage: oav project <push|list|search|get|pull> ...");
 }
 
+async function apiTextRequest(cfg, endpoint, options = {}) {
+  const base = cfg.url.replace(/\/+$/, "");
+  const res = await fetch(`${base}${endpoint}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      ...(options.headers || {}),
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = res.statusText;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed.error) msg = parsed.error;
+    } catch {}
+    throw new Error(`${res.status} ${msg}`);
+  }
+  return text;
+}
+
+function readStdinUtf8() {
+  if (process.stdin.isTTY) return "";
+  return fs.readFileSync(0, "utf8");
+}
+
+async function cmdContext(sub, rest, flags) {
+  const cfg = loadConfig();
+
+  if (sub === "save") {
+    const slug = rest[0];
+    if (!slug) {
+      throw new Error(
+        'Usage: oav context save <slug> [--file <path> | --text "..." | stdin] [--title "..."] [--summary "..."] [--project "..."] [--agent "..."] [--append] [--share] [--mirror-dir <dir>] [--allow-secrets]',
+      );
+    }
+    let content = "";
+    if (flags.file) {
+      content = fs.readFileSync(expandHome(String(flags.file)), "utf8");
+    } else if (typeof flags.text === "string") {
+      content = flags.text;
+    } else if (rest.length > 1) {
+      content = rest.slice(1).join(" ");
+    } else {
+      content = readStdinUtf8();
+    }
+    if (!content.trim()) {
+      throw new Error("Context content is required via --file, --text, or stdin");
+    }
+
+    const saved = await apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        title: typeof flags.title === "string" ? flags.title : undefined,
+        summary: typeof flags.summary === "string" ? flags.summary : undefined,
+        project: typeof flags.project === "string" ? flags.project : undefined,
+        sourceAgent: typeof flags.agent === "string" ? flags.agent : "cli",
+        content,
+        append: Boolean(flags.append),
+        allowSecrets: Boolean(flags["allow-secrets"]),
+      }),
+    });
+
+    console.log(`Saved context '${slug}' (v${saved.context.version}, ${saved.context.sizeBytes} B).`);
+
+    const mirrorDir = typeof flags["mirror-dir"] === "string" ? flags["mirror-dir"] : cfg.contextMirrorDir;
+    if (mirrorDir) {
+      const targetRoot = expandHome(mirrorDir);
+      fs.mkdirSync(targetRoot, { recursive: true });
+      const dest = resolveAllowedProjectTarget(targetRoot, `${slug}.md`);
+      if (!dest) {
+        throw new Error(`Refusing unsafe mirror target for context '${slug}' inside ${targetRoot}`);
+      }
+      const md = await apiTextRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}?format=markdown`);
+      fs.writeFileSync(dest, md, "utf8");
+      console.log(`Mirrored to ${dest}`);
+    }
+
+    if (flags.share) {
+      const shared = await apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}/share`, {
+        method: "POST",
+      });
+      const base = cfg.url.replace(/\/+$/, "");
+      console.log(`Read-only AI share URL: ${base}${shared.sharePath}`);
+    }
+    return;
+  }
+
+  if (sub === "list") {
+    const q = rest.join(" ").trim();
+    const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+    const { contexts } = await apiRequest(cfg, `/api/contexts${qs}`);
+    for (const c of contexts) {
+      console.log(
+        `${c.slug} [v${c.version}${c.project ? ` · ${c.project}` : ""}${c.shared ? " · shared" : ""}] ${c.title} (${c.updatedAt.slice(0, 16)})`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "get") {
+    const slug = rest[0];
+    if (!slug) throw new Error("Usage: oav context get <slug> [--raw]");
+    if (flags.raw) {
+      const md = await apiTextRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}?format=markdown`);
+      process.stdout.write(md);
+    } else {
+      const { context } = await apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}`);
+      console.log(JSON.stringify(context, null, 2));
+    }
+    return;
+  }
+
+  if (sub === "share") {
+    const slug = rest[0];
+    if (!slug) throw new Error("Usage: oav context share <slug> [--revoke]");
+    if (flags.revoke) {
+      await apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}/share`, { method: "DELETE" });
+      console.log(`Revoked share link for '${slug}'.`);
+    } else {
+      const shared = await apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}/share`, {
+        method: "POST",
+      });
+      const base = cfg.url.replace(/\/+$/, "");
+      console.log(`${base}${shared.sharePath}`);
+    }
+    return;
+  }
+
+  if (sub === "export") {
+    const dirArg = rest[0];
+    if (!dirArg) throw new Error("Usage: oav context export <dir>");
+    const targetDir = expandHome(dirArg);
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    const { contexts } = await apiRequest(cfg, "/api/contexts?limit=500");
+    let exported = 0;
+    let blocked = 0;
+    const indexLines = [
+      "# Open Agent Vault — Exported AI Contexts",
+      "",
+      "| Slug | Title | Project | Version | Updated |",
+      "| :--- | :--- | :--- | :---: | :--- |",
+    ];
+
+    for (const ctx of contexts) {
+      const dest = resolveAllowedProjectTarget(targetDir, `${ctx.slug}.md`);
+      if (!dest) {
+        blocked += 1;
+        console.warn(`  [blocked] Refusing unsafe export target: ${ctx.slug}.md`);
+        continue;
+      }
+      const md = await apiTextRequest(cfg, `/api/contexts/${encodeURIComponent(ctx.slug)}?format=markdown`);
+      fs.writeFileSync(dest, md, "utf8");
+      exported += 1;
+      indexLines.push(
+        `| [${ctx.slug}](./${ctx.slug}.md) | ${ctx.title.replace(/\|/g, "\\|")} | ${ctx.project || "-"} | v${ctx.version} | ${ctx.updatedAt.slice(0, 16)} |`,
+      );
+    }
+
+    const indexDest = resolveAllowedProjectTarget(targetDir, "_INDEX.md");
+    if (!indexDest) {
+      throw new Error(`Refusing unsafe _INDEX.md export target inside ${targetDir}`);
+    }
+    fs.writeFileSync(indexDest, indexLines.join("\n") + "\n", "utf8");
+    console.log(
+      `Exported ${exported} context(s) + _INDEX.md to ${targetDir}${blocked ? ` (${blocked} blocked)` : ""}.`,
+    );
+    return;
+  }
+
+  throw new Error("Usage: oav context <save|list|get|share|export> ...");
+}
+
 async function main() {
   const { positionals, flags } = parseFlags(process.argv.slice(2));
   const [cmd, sub, ...rest] = positionals;
@@ -737,6 +911,9 @@ async function main() {
     case "project":
       await cmdProject(sub || "list", rest, flags);
       break;
+    case "context":
+      await cmdContext(sub || "list", rest, flags);
+      break;
     default:
       console.log(`Open Agent Vault CLI (oav)
 
@@ -753,7 +930,12 @@ Commands:
   oav project list [query]                         List cloud-archived projects
   oav project search "<query>" [--project <slug>]  Search indexed symbols & files
   oav project get <slug> <relPath>                 Directly recall a cloud project file
-  oav project pull <slug> [targetDir] [--force]    Restore a cloud project locally`);
+  oav project pull <slug> [targetDir] [--force]    Restore a cloud project locally
+  oav context save <slug> [--file|--text] [--share] Save/append universal AI context
+  oav context list [query]                         List saved AI contexts
+  oav context get <slug> [--raw]                   Fetch context JSON or raw Markdown
+  oav context share <slug> [--revoke]              Generate or revoke read-only AI URL
+  oav context export <dir>                         Export all contexts + _INDEX.md to any cloud drive`);
   }
 }
 

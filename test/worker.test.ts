@@ -1,11 +1,16 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error -- CLI module is plain ESM JS
 import { resolveAllowedProjectTarget, resolveAllowedPullTarget, scanLocalProject } from "../cli/index.mjs";
 import { createApp } from "../src/index";
 import { scanForSecrets } from "../src/redaction";
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Minimal in-memory D1 + R2 fakes to test Worker routing, auth, MCP, and persistence logic
@@ -20,6 +25,7 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
     sync_events: [] as Array<Record<string, unknown>>,
     projects: new Map<string, Record<string, unknown>>(),
     project_files: new Map<string, Record<string, unknown>>(),
+    contexts: new Map<string, Record<string, unknown>>(),
   };
   let batchCalls = 0;
   let failNextBatch = false;
@@ -105,6 +111,16 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
           if (normalized.startsWith("SELECT") && normalized.includes("FROM project_files WHERE project_slug = ? AND rel_path = ?")) {
             return (tables.project_files.get(`${args[0]}:${args[1]}`) ?? null) as T | null;
           }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM contexts WHERE slug = ?")) {
+            return (tables.contexts.get(String(args[0])) ?? null) as T | null;
+          }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM contexts WHERE share_token_hash = ?")) {
+            const hash = String(args[0]);
+            for (const row of tables.contexts.values()) {
+              if (row.share_token_hash && row.share_token_hash === hash) return row as T;
+            }
+            return null;
+          }
           return null;
         },
         async all<T>() {
@@ -131,6 +147,32 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
           }
           if (normalized.startsWith("SELECT COUNT(*) as count FROM projects")) {
             return { results: [{ count: tables.projects.size }] as T[] };
+          }
+          if (normalized.startsWith("SELECT COUNT(*) as count FROM contexts")) {
+            return { results: [{ count: tables.contexts.size }] as T[] };
+          }
+          if (normalized.startsWith("SELECT * FROM contexts")) {
+            let rows = Array.from(tables.contexts.values());
+            let idx = 0;
+            if (normalized.includes("project = ?")) {
+              const proj = String(args[idx++]);
+              rows = rows.filter((r) => r.project === proj);
+            }
+            if (normalized.includes("source_agent = ?")) {
+              const agent = String(args[idx++]);
+              rows = rows.filter((r) => r.source_agent === agent);
+            }
+            if (normalized.includes("LIKE ?")) {
+              const needle = String(args[idx]).replace(/%/g, "").toLowerCase();
+              rows = rows.filter(
+                (r) =>
+                  String(r.slug).toLowerCase().includes(needle) ||
+                  String(r.title).toLowerCase().includes(needle) ||
+                  String(r.summary).toLowerCase().includes(needle) ||
+                  String(r.preview).toLowerCase().includes(needle),
+              );
+            }
+            return { results: rows as T[] };
           }
           if (normalized.startsWith("SELECT COUNT(*) as file_count")) {
             const slug = String(args[0]);
@@ -328,6 +370,52 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
               }
             }
             return { meta: { changes } };
+          }
+          if (normalized.startsWith("INSERT INTO contexts")) {
+            const [id, slug, title, summary, project, source_agent, tags, sha256, size_bytes, r2_key, preview, updated_at, created_at] = args;
+            tables.contexts.set(String(slug), {
+              id, slug, title, summary, project, source_agent, tags, sha256, size_bytes,
+              r2_key, preview, version: 1, share_token_hash: "", updated_at, created_at,
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("UPDATE contexts SET share_token_hash = '' WHERE slug = ?")) {
+            const row = tables.contexts.get(String(args[0]));
+            if (!row) return { meta: { changes: 0 } };
+            tables.contexts.set(String(args[0]), { ...row, share_token_hash: "" });
+            return { meta: { changes: 1 } };
+          }
+          if (normalized.startsWith("UPDATE contexts SET share_token_hash = ? WHERE id = ?")) {
+            const [hash, id] = args;
+            for (const [k, row] of tables.contexts.entries()) {
+              if (row.id === id) {
+                tables.contexts.set(k, { ...row, share_token_hash: hash });
+                return { meta: { changes: 1 } };
+              }
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (normalized.startsWith("UPDATE contexts")) {
+            const [title, summary, project, source_agent, tags, sha256, size_bytes, r2_key, preview, version, updated_at, id] = args;
+            for (const [k, row] of tables.contexts.entries()) {
+              if (row.id === id) {
+                tables.contexts.set(k, {
+                  ...row, title, summary, project, source_agent, tags, sha256, size_bytes,
+                  r2_key, preview, version, updated_at,
+                });
+                return { meta: { changes: 1 } };
+              }
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (normalized.startsWith("DELETE FROM contexts WHERE id = ?")) {
+            for (const [k, row] of tables.contexts.entries()) {
+              if (row.id === args[0]) {
+                tables.contexts.delete(k);
+                return { meta: { changes: 1 } };
+              }
+            }
+            return { meta: { changes: 0 } };
           }
           return { meta: { changes: 0 } };
         },
@@ -1002,14 +1090,14 @@ describe("Open Agent Vault Worker", () => {
       },
     });
 
-    // 3. MCP tools (10 total: 7 original + 3 project tools)
+    // 3. MCP tools (13 total: 7 original + 3 project tools + 3 context tools)
     const toolsRes = await app.request(
       "/mcp",
       { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 30, method: "tools/list" }) },
       env,
     );
     const toolsData = (await toolsRes.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(toolsData.result.tools).toHaveLength(10);
+    expect(toolsData.result.tools).toHaveLength(13);
 
     const mcpSearch = await app.request(
       "/mcp",
@@ -1182,5 +1270,251 @@ describe("Open Agent Vault Worker", () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it("supports universal AI contexts: CRUD, append, 409 concurrency, 422 secret guard, MCP recall, revocable /c/:token share links, and CLI export", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    // 1. Secret leak guard (422) & invalid slug (400)
+    const secretRes = await app.request(
+      "/api/contexts/oav-handoff",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ content: "OPENAI=sk-proj-1234567890abcdefghijklmnop" }),
+      },
+      env,
+    );
+    expect(secretRes.status).toBe(422);
+
+    const badSlug = await app.request(
+      "/api/contexts/bad%20slug!",
+      { method: "PUT", headers: auth, body: JSON.stringify({ content: "hello" }) },
+      env,
+    );
+    expect(badSlug.status).toBe(400);
+
+    // 2. Create, append, optimistic concurrency 409, and summary count
+    const createRes = await app.request(
+      "/api/contexts/oav-handoff",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({
+          title: "OAV Architecture Handoff",
+          summary: "Cloudflare Workers + D1 + R2 design",
+          project: "oav",
+          sourceAgent: "codex",
+          tags: ["architecture", "handoff"],
+          content: "Initial architectural notes.",
+        }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(200);
+    const created = (await createRes.json()) as { context: { sha256: string; version: number } };
+    expect(created.context.version).toBe(1);
+
+    const appendRes = await app.request(
+      "/api/contexts/oav-handoff",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({
+          content: "Follow-up decision from Claude.",
+          append: true,
+          sourceAgent: "claude",
+          expectedSha256: created.context.sha256,
+        }),
+      },
+      env,
+    );
+    expect(appendRes.status).toBe(200);
+    const appended = (await appendRes.json()) as { context: { version: number; content: string } };
+    expect(appended.context.version).toBe(2);
+    expect(appended.context.content).toContain("Initial architectural notes.");
+    expect(appended.context.content).toContain("Follow-up decision from Claude.");
+
+    // Stale expectedSha256 triggers 409 conflict
+    const conflictRes = await app.request(
+      "/api/contexts/oav-handoff",
+      {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({
+          content: "Conflicting edit",
+          expectedSha256: created.context.sha256,
+        }),
+      },
+      env,
+    );
+    expect(conflictRes.status).toBe(409);
+    expect(await conflictRes.json()).toMatchObject({ conflict: true, item: { version: 2 } });
+
+    const summaryRes = await app.request("/api/summary", { headers: auth }, env);
+    expect(await summaryRes.json()).toMatchObject({ counts: { contexts: 1 } });
+
+    // 3. MCP tools: context_save, context_list, context_get (markdown & json)
+    const mcpSave = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 40,
+          method: "tools/call",
+          params: {
+            name: "context_save",
+            arguments: { slug: "mcp-ctx", title: "MCP Context", content: "Saved via MCP." },
+          },
+        }),
+      },
+      env,
+    );
+    expect(mcpSave.status).toBe(200);
+
+    const mcpList = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 41,
+          method: "tools/call",
+          params: { name: "context_list", arguments: { query: "Handoff" } },
+        }),
+      },
+      env,
+    );
+    const mcpListBody = (await mcpList.json()) as { result: { content: Array<{ text: string }> } };
+    expect(mcpListBody.result.content[0]?.text).toContain("oav-handoff");
+
+    const mcpGetMd = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 42,
+          method: "tools/call",
+          params: { name: "context_get", arguments: { slug: "oav-handoff" } },
+        }),
+      },
+      env,
+    );
+    const mcpGetMdBody = (await mcpGetMd.json()) as { result: { content: Array<{ text: string }> } };
+    expect(mcpGetMdBody.result.content[0]?.text).toContain("# OAV Architecture Handoff");
+    expect(mcpGetMdBody.result.content[0]?.text).toContain("## Summary");
+
+    const mcpGetJson = await app.request(
+      "/mcp",
+      {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 43,
+          method: "tools/call",
+          params: { name: "context_get", arguments: { slug: "oav-handoff", format: "json" } },
+        }),
+      },
+      env,
+    );
+    const mcpGetJsonBody = (await mcpGetJson.json()) as { result: { content: Array<{ text: string }> } };
+    expect(JSON.parse(mcpGetJsonBody.result.content[0]!.text)).toMatchObject({ slug: "oav-handoff", version: 2 });
+
+    // 4. Public read-only share link lifecycle
+    const badTok = await app.request("/c/short-bad", {}, env);
+    expect(badTok.status).toBe(404);
+
+    const shareRes = await app.request("/api/contexts/oav-handoff/share", { method: "POST", headers: auth }, env);
+    expect(shareRes.status).toBe(200);
+    const { token, sharePath } = (await shareRes.json()) as { token: string; sharePath: string };
+    expect(sharePath).toBe(`/c/${token}`);
+
+    // Public GET /c/:token works WITHOUT Authorization header
+    const publicRes = await app.request(sharePath, {}, env);
+    expect(publicRes.status).toBe(200);
+    expect(publicRes.headers.get("content-type")).toContain("text/markdown");
+    expect(publicRes.headers.get("cache-control")).toBe("no-store");
+    expect(publicRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const publicMd = await publicRes.text();
+    expect(publicMd).toContain("slug: \"oav-handoff\"");
+    expect(publicMd).toContain("Follow-up decision from Claude.");
+
+    // Revoke share link -> old token returns 404
+    const revokeRes = await app.request("/api/contexts/oav-handoff/share", { method: "DELETE", headers: auth }, env);
+    expect(revokeRes.status).toBe(200);
+    const revokedFetch = await app.request(sharePath, {}, env);
+    expect(revokedFetch.status).toBe(404);
+
+    // 5. CLI `oav context export <dir>` writes <slug>.md + _INDEX.md and blocks symlink escape
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const port = (server.address() as { port: number }).port;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === "string") headers.set(k, v);
+      }
+      const r = await app.fetch(
+        new Request(`http://127.0.0.1:${port}${req.url}`, {
+          method: req.method,
+          headers,
+          body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks),
+        }),
+        env,
+      );
+      res.writeHead(r.status, Object.fromEntries(r.headers.entries()));
+      res.end(Buffer.from(await r.arrayBuffer()));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as { port: number }).port;
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oav-ctx-export-"));
+    const fakeHome = path.join(tmpRoot, "home");
+    const exportDir = path.join(tmpRoot, "icloud-contexts");
+    const outsideDir = path.join(tmpRoot, "outside");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(exportDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeHome, ".open-agent-vault.json"),
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, token: "tok", device: "test" }),
+    );
+    // Plant a symlink at mcp-ctx.md pointing outside exportDir to verify escape protection
+    fs.symlinkSync(path.join(outsideDir, "pwn.md"), path.join(exportDir, "mcp-ctx.md"));
+
+    try {
+      await execFileAsync(
+        process.execPath,
+        [path.resolve("cli/index.mjs"), "context", "export", exportDir],
+        { env: { ...process.env, HOME: fakeHome } },
+      );
+      expect(fs.existsSync(path.join(exportDir, "oav-handoff.md"))).toBe(true);
+      expect(fs.readFileSync(path.join(exportDir, "oav-handoff.md"), "utf8")).toContain("OAV Architecture Handoff");
+      expect(fs.existsSync(path.join(exportDir, "_INDEX.md"))).toBe(true);
+      expect(fs.readFileSync(path.join(exportDir, "_INDEX.md"), "utf8")).toContain("oav-handoff");
+      expect(fs.existsSync(path.join(outsideDir, "pwn.md"))).toBe(false);
+    } finally {
+      server.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    // 6. Missing R2 blob returns 502 + Dashboard HTML has Contexts tab with zero inline onclick
+    env._r2Store.delete("contexts/oav-handoff.md");
+    const missingCtx = await app.request("/api/contexts/oav-handoff", { headers: auth }, env);
+    expect(missingCtx.status).toBe(502);
+
+    const html = await (await app.request("/", {}, env)).text();
+    expect(html).not.toContain("onclick=");
+    expect(html).toContain('data-tab="contexts"');
+
+    const delCtx = await app.request("/api/contexts/oav-handoff", { method: "DELETE", headers: auth }, env);
+    expect(delCtx.status).toBe(200);
   });
 });
