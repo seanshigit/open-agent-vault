@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/banner.svg" alt="Open Agent Vault Banner" width="100%" />
+  <img src="./assets/hero.jpg" alt="Open Agent Vault — 把散落本地的 AI 资产，统一收进私有云" width="100%" />
 </p>
 
 <h1 align="center">Open Agent Vault (<code>oav</code>)</h1>
@@ -10,11 +10,11 @@
 </p>
 
 <p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" />
-  <img src="https://img.shields.io/badge/Storage-D1%20%2B%20R2-2563EB?style=flat-square" alt="D1 + R2" />
-  <img src="https://img.shields.io/badge/Protocol-MCP%20JSON--RPC-10B981?style=flat-square" alt="MCP" />
-  <img src="https://img.shields.io/badge/CLI-Zero--Dep%20Node%2020%2B-334155?style=flat-square&logo=node.js&logoColor=white" alt="Zero-Dep CLI" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3B82F6?style=for-the-badge" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=for-the-badge&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" />
+  <img src="https://img.shields.io/badge/Storage-D1%20%2B%20R2-2563EB?style=for-the-badge" alt="D1 + R2" />
+  <img src="https://img.shields.io/badge/Protocol-MCP%20JSON--RPC-10B981?style=for-the-badge" alt="MCP" />
+  <img src="https://img.shields.io/badge/CLI-Zero--Dep%20Node%2020%2B-1E293B?style=for-the-badge&logo=node.js&logoColor=white" alt="Zero-Dep CLI" />
 </p>
 
 <p align="center">
@@ -23,24 +23,40 @@
   </a>
 </p>
 
+<p align="center">
+  <a href="#preview">产品预览</a> &nbsp;·&nbsp;
+  <a href="#why">解决的痛点</a> &nbsp;·&nbsp;
+  <a href="#architecture">系统架构</a> &nbsp;·&nbsp;
+  <a href="#security-performance">安全与实测性能</a> &nbsp;·&nbsp;
+  <a href="#deploy">一键部署</a> &nbsp;·&nbsp;
+  <a href="#cli">CLI &amp; MCP</a>
+</p>
+
 ---
+
+<a id="preview"></a>
+
+## 产品预览 · Web 控制台 &amp; 零依赖 CLI
+
+无需单独构建前端，部署 Worker 即自带深色控制台；本地零依赖 Node 20+ CLI 一条命令完成跨机增量同步。
+
+<p align="center">
+  <img src="./assets/dashboard-showcase.jpg" alt="Open Agent Vault Web Dashboard and CLI Preview" width="100%" />
+</p>
+
+---
+
+<a id="why"></a>
 
 ## 为什么做这个项目？（解决的痛点）
 
-如果你每天同时用 **Antigravity、Codex、Claude Code、Cursor** 等多个 AI 编程工具，还在公司电脑、家里电脑之间来回切换，大概率已经踩过这些坑：
+如果你每天同时开着 **Antigravity、Codex、Claude Code、Cursor**，还在公司与家里的电脑之间来回切换，这些痛点一定很熟悉：
 
-1. **多 Agent 配置割裂**：Skills 在 `~/.agents/skills`，规则散落在 `~/.codex/AGENTS.md`、`~/.gemini/config/AGENTS.md`、`~/.claude/CLAUDE.md`，每个工具各自为政。
-2. **换台设备 AI 就“失忆”**：在 A 电脑上沉淀好的工作流、编码习惯（Memories）、架构决策和任务复盘（Tasks），切到 B 电脑全得重新教一遍。
-3. **土办法各有硬伤**：
-   - **纯 Git 仓库**：能同步静态文件，但没有原生 **MCP 接口**，Agent 无法在对话中直接读写记忆与任务；也缺乏开箱即用的密钥拦截。
-   - **iCloud / 网盘同步**：不同步非目录文件不说，跨端并发写入极易静默覆盖，更怕把 SQLite 数据库同步损坏或把本地密钥误传上网盘。
-   - **第三方 SaaS Memory**：个人私有规则和工作流存在别人服务器上，既担心隐私，又受限于订阅费用和厂商锁定。
+- **多 Agent 配置割裂**：Skills 在 `~/.agents/skills`，规则散落在 `~/.codex/AGENTS.md`、`~/.gemini/config/AGENTS.md`、`~/.claude/CLAUDE.md`，各管各的。
+- **换台电脑 AI 就“失忆”**：在 A 电脑上沉淀好的工作流、编码习惯（Memories）、踩坑知识库和任务复盘（Tasks），切到 B 电脑全得重新交代。
+- **土办法各有硬伤**：纯 Git 没有原生 MCP 接口，Agent 对话中读不到习惯和任务；iCloud / 网盘同步容易静默覆盖、损毁 SQLite，还怕误传本地密钥；第三方 SaaS 又存在隐私与厂商锁定焦虑。
 
-**Open Agent Vault** 的目标很简单：**用你自己的 Cloudflare 免费/极低成本账号，5 分钟搭一个只属于你自己的私有 AI 资产库**，同时提供本地同步 CLI、云端 MCP Server 和自带深色 Web 面板。
-
----
-
-## 方案对比
+> **Open Agent Vault** 让你用自己的 Cloudflare 账号，**1 分钟一键部署**一套私有 AI 资产库（个人使用基本在免费额度内），同时打通本地 CLI、云端 MCP Server 与 Web 面板。
 
 | 维度 | Open Agent Vault (`oav`) | Private Git Repo | iCloud / 网盘同步 | 第三方 SaaS Memory |
 | :--- | :--- | :--- | :--- | :--- |
@@ -48,11 +64,20 @@
 | **多设备冲突保护** | ✅ SHA-256 乐观锁（`409` + 本地基线） | ✅ 手动 merge | ❌ 易静默覆盖 / 损库 | ✅ 云端托管 |
 | **防密钥误传拦截** | ✅ 服务端全量扫描拦截（`422`） | ⚠️ 需自配 pre-commit | ❌ 无 | ❌ 依赖平台 |
 | **拉取路径安全（防 Prompt Injection 越权写盘）** | ✅ 路径校验 + 白名单 + 软链逃逸防护 | ✅ 仅限仓库目录 | ❌ 整目录同步 | N/A |
-| **数据主权 & 成本** | ✅ 100% 私有部署，CF 免费额度够用 | ✅ 免费 | ⚠️ 受限平台 | ❌ 数据在第三方 |
+| **数据主权 &amp; 成本** | ✅ 100% 私有部署，CF 免费额度够用 | ✅ 免费 | ⚠️ 受限平台 | ❌ 数据在第三方 |
 
 ---
 
-## Architecture / 架构概览
+<a id="architecture"></a>
+
+## 系统架构 · Architecture
+
+<p align="center">
+  <img src="./assets/architecture.jpg" alt="Open Agent Vault Architecture on Cloudflare Edge" width="100%" />
+</p>
+
+<details>
+<summary>查看文本 Mermaid 架构图</summary>
 
 ```mermaid
 flowchart LR
@@ -63,7 +88,7 @@ flowchart LR
 
   subgraph Edge["Cloudflare Worker (Hono · src/index.ts)"]
     AUTH["Default-Deny Auth<br/>Timing-Safe SHA-256 Bearer"]
-    GUARD["Security & Sync Engine<br/>Secret Scan · targetPath Guard<br/>Optimistic Concurrency (409)"]
+    GUARD["Security & Sync Engine<br/>Secret Scan · targetPath Guard<br/>Batch Sync · 409 Conflict Lock"]
     UI["Built-in Web UI (/)<br/>XSS-Safe Dashboard"]
   end
 
@@ -72,7 +97,7 @@ flowchart LR
     R2[("R2 (VAULT_BUCKET)<br/>Full Markdown / Skill Blobs")]
   end
 
-  CLI -- "REST /api/sync/push & /api/items" --> AUTH
+  CLI -- "REST /api/sync/push & /api/sync/pull & /api/items?compact=1" --> AUTH
   MCP -- "JSON-RPC 2.0 POST /mcp" --> AUTH
   AUTH --> GUARD
   GUARD --> D1
@@ -80,76 +105,83 @@ flowchart LR
   UI -. "Browser + VAULT_API_KEY" .-> AUTH
 ```
 
----
-
-## v3 安全与同步硬核保障
-
-把个人开发配置放上云端，最不能妥协的是**安全性**与**不丢数据**。当前 **v3** 经过多轮对抗审查与第一性原理精简，所有保障均已在代码与单测中落地：
-
-- **默认拒绝鉴权（Default-Deny Bearer Auth）**：除 `GET /` 与 `GET /api/health` 外，所有 `/api/*` 与 `/mcp` 统一经过 `requireAuth`；Token 比对使用 SHA-256 摘要 + 常量时间比较（`timingSafeEqualStrings`），不泄露密钥长度或前缀。
-- **全链路防密钥泄露拦截（Secret Leak Guard）**：`PUT /api/items/*`、`POST /api/memories`、`POST /api/tasks`、`POST /api/sync/push` 以及所有 MCP 写入工具默认扫描 Private Key、OpenAI/Stripe、Anthropic、GitHub、AWS、Google、Slack 等凭证模式，命中即阻断（REST 返回 `422`，MCP 返回 `isError: true`，批量推送归入 `blocked[]`）。
-- **防 `oav pull` 越权写盘（防 Prompt Injection 本地 RCE）**：
-  - 服务端 `validateTargetPath()` 严格拒绝空字节、反斜杠、`..` 路径段以及非 `~/` 开头的 `targetPath`。
-  - CLI `resolveAllowedPullTarget()` 在写盘前解析真实规范路径，**仅允许**写入配置中明确声明的 `rules` / `knowledge` 路径，或严格位于 `skillRoots` 目录内部的文件；对真实软链逃逸与悬空软链（dangling symlink）均直接拦截拒写。
-- **多设备并发冲突保护（拒绝静默覆盖）**：
-  - CLI 在 `~/.open-agent-vault-state.json` 维护每项资产的同步基线 SHA-256。
-  - `oav push` 携带 `expectedSha256`，若远端已被其他设备更新，服务端拒绝覆盖（单条 `PUT` 返回 `409`，批量推送归入 `conflicts[]`）且 CLI 非零退出；`oav pull` 检测到未推送的本地修改同样中止覆盖（除非显式 `--force`，且覆盖前默认保留 `.bak`）。
-  - `POST /api/sync/push` 在写入任何 R2/D1 之前先完成整批预校验，杜绝“写一半报错”的脏状态。
-- **杜绝 R2 缺失静默截断**：当 D1 元数据存在但对应 R2 对象丢失时，`getVaultItem()` 显式抛出 `VaultStorageError` 返回 HTTP `502`，绝不拿 600 字符的 `preview` 充当完整文件返回。
-- **Web 控制台防存储型 XSS**：`esc()` 完整转义 `& < > " '`；移除全部内联 `onclick`，改用 `data-*` 属性与单个 `#app` 事件委托；Task ID 强制校验 `/^[a-zA-Z0-9_-]{1,64}$/`。
+</details>
 
 ---
 
-## Deploy to Cloudflare / 部署方式
+<a id="security-performance"></a>
+
+## 安全加固与实测性能 · v3 Hardened &amp; Benchmarked
+
+把个人开发配置放上云端，最不能妥协的是**安全底线**、**不丢数据**和**够快够省**。经过多轮对抗审查与数据驱动压测优化，核心保障全部落实在代码与 11 项自动化测试中：
+
+<p align="center">
+  <img src="./assets/security-performance.jpg" alt="Open Agent Vault v3 Security Guarantees and Benchmarked Performance" width="100%" />
+</p>
+
+### 核心安全底线
+- **默认拒绝鉴权（Default-Deny Bearer Auth）**：除 `GET /` 与 `GET /api/health` 外，全部 `/api/*` 与 `/mcp` 统一经过 `requireAuth`；采用 SHA-256 摘要 + 常量时间比对（`timingSafeEqualStrings`），且未鉴权请求不触发 D1 访问。
+- **全链路防密钥泄露拦截**：所有资产、记忆、任务与批量推送接口及 MCP 写入工具，默认扫描 Private Key、OpenAI/Stripe、Anthropic、GitHub、AWS、Google、Slack 等凭证模式，命中直接阻断（`422` / MCP `isError` / `blocked[]`）。
+- **防 `oav pull` 越权写盘（防 Prompt Injection 本地 RCE）**：服务端 `validateTargetPath()` 拒绝 `\0`、`\`、`..` 及非 `~/` 路径；CLI `resolveAllowedPullTarget()` 通过 `lstatSync` + `realpathSync` 严格校验白名单目录，同时阻断软链逃逸与悬空软链（dangling symlink）。
+- **多设备并发冲突保护**：CLI 在 `~/.open-agent-vault-state.json` 记录基线 SHA-256；推送携带 `expectedSha256`，远端已变即拒写（`409` / `conflicts[]`）；拉取发现本地未推送改动默认跳过（除非 `--force`，覆盖前默认留 `.bak`）；R2 对象缺失显式报 `502`，绝不拿 600 字节预览充数。
+- **Web 控制台防存储型 XSS**：完整转义 `& < > " '`，移除全部内联 `onclick`，采用 `data-*` 单一事件委托并强制校验 `task.id` 格式。
+
+### 实测同步性能（N=30 × 2 KB 资产，5 轮中位数，模拟边缘 RTT）
+
+| 同步场景 | 原始串行版 | 当前 v3 批量并发版 | 实测提升 |
+| :--- | :--- | :--- | :--- |
+| **`oav pull`（30 份资产）** | `1551.3ms` · 31 HTTP / 31 D1 | **`374.4ms`** · 3 HTTP / 3 D1 | **提速 4.1×（-75.9%）· 请求数 -90.3%** |
+| **`oav push`（30 份资产）** | `1221.2ms` · 62 D1（触碰 50 子请求上限） | **`380.4ms`** · 5 D1（单批 ≤22 子请求） | **提速 3.2×（-68.8%）· D1 往返 -91.9%** |
+| **`GET /api/summary` + `oav status`** | 4 D1 · `30,960 B` | **1 D1** · **`12,721 B`** (`?compact=1`) | **D1 -75.0% · 响应体积 -58.9%** |
+
+---
+
+<a id="deploy"></a>
+
+## 部署方式 · Deploy to Cloudflare
 
 ### 方式 A（推荐）：一键部署 + 随仓库自动更新
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/seanshigit/open-agent-vault)
 
-1. 点击上方按钮，登录 Cloudflare 并授权 GitHub，Cloudflare 会自动在你的账号下**克隆仓库、创建 D1 数据库 (`open-agent-vault-db`) 与 R2 存储桶 (`open-agent-vault-files`)** 并部署 Worker。
-2. 在 Cloudflare Worker 设置中配置环境变量 Secret：`VAULT_API_KEY`（自定义一串强随机密钥）。
-3. **零配置自动建表**：首次通过鉴权的 API / MCP 请求会自动幂等初始化 D1 表结构（`ensureSchema`），无需手动跑 migration。
-4. **开启自动追更上游**：在你克隆出来的 GitHub 仓库里打开 **Actions → 启用 `Sync Upstream` 工作流**。之后每天（也可随时手动点 Run workflow）自动拉取上游 `open-agent-vault` 最新代码（保留你的 `wrangler.jsonc`），推送到你的 `main` 分支，进而自动触发 Cloudflare Workers Builds 重新部署。
+1. **点击一键部署**：登录 Cloudflare 并授权 GitHub，平台会自动在你的账号下**克隆仓库、创建 D1 数据库 (`open-agent-vault-db`) 与 R2 存储桶 (`open-agent-vault-files`)** 并部署上线。
+2. **设置访问密钥**：在 Cloudflare Worker 设置中添加 Secret：`VAULT_API_KEY`（自定义强随机字符串）。
+3. **零配置自动建表**：首次通过鉴权的 API / MCP 请求会自动幂等初始化 D1 表结构（`ensureSchema`），无需手动执行 SQL 迁移。
+4. **开启随上游自动更新**：在克隆出的仓库打开 **Actions → 启用 `Sync Upstream` 工作流**。之后每天（也可随时手动 Run workflow）自动同步本仓库最新代码并**保留你的 `wrangler.jsonc`**，推送到你的 `main` 分支后自动触发 Cloudflare Workers Builds 重新部署。
 
----
+<details>
+<summary>方式 B：GitHub Actions 自动部署（Fork / 自托管）</summary>
 
-### 方式 B：GitHub Actions 自动部署（Fork / 自托管）
-
-在你的仓库 **Settings → Secrets and variables → Actions** 中添加：
-
-- `CLOUDFLARE_API_TOKEN`（拥有 Workers + D1 + R2 部署权限）
+在仓库 **Settings → Secrets and variables → Actions** 中添加：
+- `CLOUDFLARE_API_TOKEN`（Workers + D1 + R2 部署权限）
 - `CLOUDFLARE_ACCOUNT_ID`
 
-之后每次推送到 `main`（或手动触发 `CI & Deploy`），工作流会自动运行 `typecheck` → `test` → `wrangler d1 migrations apply VAULT_DB --remote -y` → `wrangler deploy`。未配置密钥的 Fork 会自动跳过部署步骤，CI 依然保持绿色。
+每次推送 `main` 或手动触发 `CI & Deploy`，会自动运行 `typecheck` → `test` → `wrangler d1 migrations apply VAULT_DB --remote -y` → `wrangler deploy`。未配置密钥的 Fork 会优雅跳过部署步骤，CI 保持绿色。
 
----
+</details>
 
-### 方式 C：本地 CLI 手动部署
+<details>
+<summary>方式 C：本地 CLI 手动部署 &amp; 本地开发测试</summary>
 
 ```bash
 npm install
 npx wrangler login
 
-# 1. 创建 D1 与 R2，并将返回的 database_id 填入 wrangler.jsonc（如需本地指定）
+# 1. 创建 D1 与 R2（如需本地固定 ID，将 database_id 写入 wrangler.jsonc）
 npx wrangler d1 create open-agent-vault-db
 npx wrangler r2 bucket create open-agent-vault-files
 
-# 2. 设置私有访问密钥，执行迁移并部署
+# 2. 设置密钥、执行迁移并部署
 npx wrangler secret put VAULT_API_KEY
 npm run deploy:migrate
 ```
 
-部署完成后，在浏览器打开 `https://open-agent-vault.<your-subdomain>.workers.dev`，输入 `VAULT_API_KEY` 即可进入控制台。
-
-<details>
-<summary>本地开发与测试命令</summary>
-
+本地开发与回归测试：
 ```bash
 cp .dev.vars.example .dev.vars
 npm run db:migrate:local
 npm run dev
 
-# 类型检查 + 单元测试（含安全、同步与自动建表回归测试）
 npm run typecheck
 npm test
 ```
@@ -158,42 +190,37 @@ npm test
 
 ---
 
-## CLI Quickstart / 本地同步 CLI
+<a id="cli"></a>
 
-零第三方依赖，Node.js 20+ 开箱即用（配置文件保存在 `~/.open-agent-vault.json`，权限 `0600`）：
+## CLI 快速上手 &amp; MCP 接入
+
+### 1. 本地同步 CLI（零依赖 · Node.js 20+）
+
+配置文件保存在 `~/.open-agent-vault.json`（权限 `0600`），默认自动发现 `~/.agents/skills` 与 `AGENTS.md` / `CLAUDE.md`：
 
 ```bash
-# 1. 初始化连接到你的 Worker
+# 初始化连接
 node ./cli/index.mjs init \
   --url https://open-agent-vault.<your-subdomain>.workers.dev \
   --token <YOUR_VAULT_API_KEY>
 
-# 2. 查看本机与云端的差异（默认发现 ~/.agents/skills 与 AGENTS.md / CLAUDE.md）
+# 查看本机与云端差异
 node ./cli/index.mjs status
 
-# 3. 增量推送变更（自动拦截密钥、检测多端冲突）
+# 分片并发推送变更（自动拦截密钥、检测多端冲突）
 node ./cli/index.mjs push
-# 如需强制覆盖或允许特定文本跳过密钥检查：
-# node ./cli/index.mjs push --force
-# node ./cli/index.mjs push --allow-secrets
 
-# 4. 在另一台设备安全拉取（白名单校验 + 冲突检测 + 默认 .bak 备份）
+# 在另一台设备安全批量拉取（白名单校验 + 冲突保护 + 默认 .bak 备份）
 node ./cli/index.mjs pull
-# 如需强制覆盖本地修改或跳过 .bak 备份：
-# node ./cli/index.mjs pull --force --no-backup
 
-# 5. 在终端随手记录习惯记忆与任务复盘
+# 终端随手记录习惯记忆与任务复盘
 node ./cli/index.mjs memory add "Prefer minimal surgical diffs" --category habit
-node ./cli/index.mjs memory list surgical
-node ./cli/index.mjs task add "Deploy Open Agent Vault" --status done --project oav --notes "All checks green"
-node ./cli/index.mjs task list
+node ./cli/index.mjs task add "Deploy Open Agent Vault" --status done --project oav
 ```
 
----
+### 2. 接入 AI Agent（MCP Server）
 
-## MCP Config / 接入 AI Agent
-
-将下面这段配置加入 **Antigravity、Claude Code、Codex、Cursor** 等支持 HTTP MCP 的客户端：
+将以下配置加入 **Antigravity、Claude Code、Codex、Cursor** 等支持 HTTP MCP 的客户端：
 
 ```json
 {
@@ -208,7 +235,8 @@ node ./cli/index.mjs task list
 }
 ```
 
-已暴露的 7 个 MCP 工具：
+<details>
+<summary>查看已暴露的 7 个 MCP 工具与项目目录结构</summary>
 
 | Tool | 说明 |
 | :--- | :--- |
@@ -220,40 +248,32 @@ node ./cli/index.mjs task list
 | `task_log` | 创建或更新任务记录与复盘（强制任务 ID 校验 + 密钥扫描） |
 | `task_list` | 按状态、项目或关键词查询任务列表 |
 
----
-
-## Project Structure / 项目结构
-
 ```text
 open-agent-vault/
 ├── .github/workflows/
-│   ├── ci-deploy.yml       # CI 测试 + 可选 Cloudflare 自动迁移与部署
-│   └── sync-upstream.yml   # 下游克隆仓库每日自动同步上游更新
+│   ├── ci-deploy.yml           # CI 测试 + 可选 Cloudflare 自动迁移与部署
+│   └── sync-upstream.yml       # 下游克隆仓库每日自动同步上游更新
 ├── assets/
-│   └── banner.svg          # README 矢量头图（适配 GitHub 深/浅色模式）
-├── cli/
-│   └── index.mjs           # 零依赖本地同步 CLI (oav)
-├── migrations/
-│   └── 0001_init.sql       # D1 数据库表结构（vault_items / memories / tasks / sync_events）
-├── src/
-│   ├── index.ts            # Hono 路由、默认拒绝鉴权、D1 自动建表、统一错误处理
-│   ├── db.ts               # D1 + R2 持久化、幂等 schema 引导、路径/ID 校验与乐观锁冲突检测
-│   ├── mcp.ts              # JSON-RPC 2.0 MCP Server 实现
-│   ├── redaction.ts        # 密钥泄露正则扫描与 VaultSecretError 守卫
-│   ├── auth.ts             # 常量时间 Bearer Token 比对与 SHA-256 工具
-│   └── ui.ts               # 内置无构建深色 Web 控制台
-├── test/
-│   └── worker.test.ts      # Vitest 单元测试与安全/同步/自动建表回归测试
-└── wrangler.jsonc          # Cloudflare Workers / D1 / R2 配置（兼容一键部署自动配额）
+│   ├── hero.jpg                # 顶部主视觉海报
+│   ├── dashboard-showcase.jpg  # Web 控制台 + CLI 实景预览图
+│   ├── architecture.jpg        # 系统架构信息图
+│   └── security-performance.jpg# 安全加固与 v3 性能 Bento 图
+├── cli/index.mjs               # 零依赖本地同步 CLI (oav)
+├── migrations/0001_init.sql    # D1 数据库表结构
+├── src/                        # Hono Worker 源码（index / db / mcp / redaction / auth / ui）
+├── test/worker.test.ts         # Vitest 单元测试与安全/同步/并发回归测试
+└── wrangler.jsonc              # Cloudflare Workers / D1 / R2 自动配额配置
 ```
+
+</details>
 
 ---
 
-## Feedback & Contributing / 欢迎指正
+## 欢迎指正 · Feedback &amp; Contributing
 
-这还是一个非常早期的开源小项目，起因只是自己被多设备、多 AI 工具的本地配置同步折腾得受不了，顺手撸了一个够用、安全、维护成本低的私有底座。
+这还是一个很早期的开源小项目，起因只是自己被多设备、多 AI 工具的本地配置同步折腾得受不了，顺手搭了一套够用、安全、维护成本低的私有底座。
 
-目前还有很多值得继续打磨的地方（例如客户端端到端加密 E2EE、更细粒度的双向三方合并、更多 Agent 路径预设等）。如果你也在用多台设备和多个 AI Coding Agent，**非常欢迎提 Issue 拍砖、指出安全或设计上的盲区，或者直接发 PR 一起完善**。
+目前还有很多值得继续打磨的地方（例如客户端端到端加密 E2EE、更细粒度的三方合并、更多 Agent 路径预设等）。如果你也在用多台设备和多个 AI Coding Agent，**非常欢迎提 Issue 拍砖、指出安全或设计上的盲区，或者直接发 PR 一起完善**。
 
 ---
 
