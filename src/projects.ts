@@ -3,6 +3,7 @@ import {
   VaultInputError,
   VaultStorageError,
   clampLimit,
+  parseTags,
   type VaultEnv,
 } from "./db";
 import { scanForSecrets, type SecretFinding } from "./redaction";
@@ -88,15 +89,6 @@ export function validateRelPath(raw: string | undefined): string {
     );
   }
   return rel;
-}
-
-function parseTags(raw: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
 }
 
 function mapProjectRow(row: ProjectRow): ProjectMeta {
@@ -236,6 +228,22 @@ export async function getProject(
   };
 }
 
+async function readProjectBlob(
+  env: VaultEnv,
+  slug: string,
+  row: ProjectFileRow,
+  omitPreview = false,
+): Promise<ProjectFileWithContent> {
+  const obj = await env.VAULT_BUCKET.get(row.r2_key);
+  if (!obj) {
+    throw new VaultStorageError(
+      `Missing blob in R2 for project ${slug}/${row.rel_path} (${row.r2_key})`,
+    );
+  }
+  const meta = mapProjectFileRow(row);
+  return { ...meta, preview: omitPreview ? "" : meta.preview, content: await obj.text() };
+}
+
 export async function getProjectFile(
   env: VaultEnv,
   rawSlug: string,
@@ -249,15 +257,7 @@ export async function getProjectFile(
   )
     .bind(slug, relPath)
     .first<ProjectFileRow>();
-  if (!row) return null;
-
-  const obj = await env.VAULT_BUCKET.get(row.r2_key);
-  if (!obj) {
-    throw new VaultStorageError(
-      `Missing blob in R2 for project ${slug}/${relPath} (${row.r2_key})`,
-    );
-  }
-  return { ...mapProjectFileRow(row), content: await obj.text() };
+  return row ? readProjectBlob(env, slug, row) : null;
 }
 
 export async function pullProjectFiles(
@@ -285,18 +285,7 @@ export async function pullProjectFiles(
     else missing.push(paths[i]!);
   }
 
-  const items = await Promise.all(
-    found.map(async (row) => {
-      const obj = await env.VAULT_BUCKET.get(row.r2_key);
-      if (!obj) {
-        throw new VaultStorageError(
-          `Missing blob in R2 for project ${slug}/${row.rel_path} (${row.r2_key})`,
-        );
-      }
-      return { ...mapProjectFileRow(row), preview: "", content: await obj.text() };
-    }),
-  );
-
+  const items = await Promise.all(found.map((row) => readProjectBlob(env, slug, row, true)));
   return { items, missing };
 }
 
@@ -329,27 +318,24 @@ export async function syncProjectFiles(
   const now = new Date().toISOString();
   const device = input.device?.trim() || "cli";
 
-  // Pre-validate all paths before touching R2/D1
-  const validatedFiles = input.files.map((f) => {
+  // Single pre-validation + secret-scan pass before touching R2/D1
+  const blocked: Array<{ relPath: string; secrets: SecretFinding[] }> = [];
+  const cleanFiles: Array<{ relPath: string; content: string }> = [];
+  for (const f of input.files) {
     if (typeof f?.content !== "string") {
       throw new VaultInputError("Each project file requires relPath and string content");
     }
-    return { relPath: validateRelPath(f.relPath), content: f.content };
-  });
-  const cleanDeletes = (input.deletePaths ?? []).map((p) => validateRelPath(p));
-
-  const blocked: Array<{ relPath: string; secrets: SecretFinding[] }> = [];
-  const cleanFiles: Array<{ relPath: string; content: string }> = [];
-  for (const file of validatedFiles) {
+    const relPath = validateRelPath(f.relPath);
     if (!input.allowSecrets) {
-      const secrets = scanForSecrets(file.content);
+      const secrets = scanForSecrets(f.content);
       if (secrets.length > 0) {
-        blocked.push({ relPath: file.relPath, secrets });
+        blocked.push({ relPath, secrets });
         continue;
       }
     }
-    cleanFiles.push(file);
+    cleanFiles.push({ relPath, content: f.content });
   }
+  const cleanDeletes = (input.deletePaths ?? []).map((p) => validateRelPath(p));
 
   // Prepare hashes, languages, symbols, and previews in parallel
   const prepared = await Promise.all(
@@ -496,6 +482,17 @@ export async function syncProjectFiles(
     | undefined;
   const fileCount = Number(stats?.file_count ?? estFileCount);
   const totalBytes = Number(stats?.total_bytes ?? estTotalBytes);
+
+  // Reconcile projects table stats if concurrent chunks shifted the count/bytes
+  if (fileCount !== estFileCount || totalBytes !== estTotalBytes) {
+    await env.VAULT_DB.prepare(
+      `UPDATE projects
+       SET name = ?, description = ?, root_path = ?, tags = ?, file_count = ?, total_bytes = ?, source_device = ?, updated_at = ?
+       WHERE slug = ?`,
+    )
+      .bind(name, description, rootPath, JSON.stringify(tags), fileCount, totalBytes, device, now, slug)
+      .run();
+  }
 
   return {
     project: {

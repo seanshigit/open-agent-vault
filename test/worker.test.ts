@@ -1118,6 +1118,42 @@ describe("Open Agent Vault Worker", () => {
     const delRes = await app.request("/api/projects/demo-app", { method: "DELETE", headers: auth }, env);
     expect(delRes.status).toBe(200);
 
+    // 5b. Concurrent multi-chunk sync reconciles exact projects.file_count in D1
+    await Promise.all([
+      app.request(
+        "/api/projects/concurrent-app/sync",
+        {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            files: [
+              { relPath: "src/a.ts", content: "export const a = 1;\n" },
+              { relPath: "src/b.ts", content: "export const b = 2;\n" },
+            ],
+          }),
+        },
+        env,
+      ),
+      app.request(
+        "/api/projects/concurrent-app/sync",
+        {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            files: [
+              { relPath: "src/c.ts", content: "export const c = 3;\n" },
+              { relPath: "src/d.ts", content: "export const d = 4;\n" },
+            ],
+          }),
+        },
+        env,
+      ),
+    ]);
+    const listProjectsRes = await app.request("/api/projects", { headers: auth }, env);
+    expect(await listProjectsRes.json()).toMatchObject({
+      projects: [{ slug: "concurrent-app", fileCount: 4 }],
+    });
+
     // 6. CLI ignore/binary filter + project pull containment & symlink protection
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oav-proj-test-"));
     const repoDir = path.join(tmpRoot, "repo");

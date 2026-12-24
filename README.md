@@ -216,7 +216,16 @@ node ./cli/index.mjs pull
 # 终端随手记录习惯记忆与任务复盘
 node ./cli/index.mjs memory add "Prefer minimal surgical diffs" --category habit
 node ./cli/index.mjs task add "Deploy Open Agent Vault" --status done --project oav
+
+# 本地项目上云、建索引与直接调用（默认忽略 .git / node_modules / .env / 二进制 / >256KB）
+node ./cli/index.mjs project push . --slug my-app
+node ./cli/index.mjs project list
+node ./cli/index.mjs project search "calculateQuantumSettlement" --project my-app
+node ./cli/index.mjs project get my-app src/billing.ts
+node ./cli/index.mjs project pull my-app ./restored-app [--force]
 ```
+
+> **项目云盘与直接调用说明**：`oav project push` 会自动过滤 `.git`、`node_modules`、`dist`、`build`、`.wrangler`、`.env*`、lockfile、二进制文件（含空字节）与超过 256 KB 的大文件，并对剩余源码执行 `scanForSecrets()` 密钥拦截；服务端将正文存入 R2（`projects/<slug>/<relPath>`），同时在 D1 建立函数/类/标题符号索引。需要复用时，可通过 CLI（`oav project search` / `get` / `pull`）、Web 控制台的 **Projects** 标签页，或直接让 AI Agent 通过 MCP 工具检索并读取完整源码。`oav project pull` 强制校验规范路径与符号链接（含悬空软链），杜绝越权写盘。
 
 ### 2. 接入 AI Agent（MCP Server）
 
@@ -236,7 +245,7 @@ node ./cli/index.mjs task add "Deploy Open Agent Vault" --status done --project 
 ```
 
 <details>
-<summary>查看已暴露的 7 个 MCP 工具与项目目录结构</summary>
+<summary>查看已暴露的 10 个 MCP 工具与项目目录结构</summary>
 
 | Tool | 说明 |
 | :--- | :--- |
@@ -247,6 +256,9 @@ node ./cli/index.mjs task add "Deploy Open Agent Vault" --status done --project 
 | `memory_search` | 按分类或关键词检索长期记忆 |
 | `task_log` | 创建或更新任务记录与复盘（强制任务 ID 校验 + 密钥扫描） |
 | `task_list` | 按状态、项目或关键词查询任务列表 |
+| `project_list` | 列出已归档到云盘的本地项目、文件数与元数据 |
+| `project_search` | 按符号名（函数/类/标题）、路径或代码关键词检索项目索引 |
+| `project_get_file` | 直接调用并读取指定云端项目文件的完整源码（R2 缺失显式返回错误） |
 
 ```text
 open-agent-vault/
@@ -259,8 +271,10 @@ open-agent-vault/
 │   ├── architecture.jpg        # 系统架构信息图
 │   └── security-performance.jpg# 安全加固与 v3 性能 Bento 图
 ├── cli/index.mjs               # 零依赖本地同步 CLI (oav)
-├── migrations/0001_init.sql    # D1 数据库表结构
-├── src/                        # Hono Worker 源码（index / db / mcp / redaction / auth / ui）
+├── migrations/
+│   ├── 0001_init.sql           # D1 基础表结构（vault_items / memories / tasks / sync_events）
+│   └── 0002_projects.sql       # D1 项目云盘与代码索引表（projects / project_files）
+├── src/                        # Hono Worker 源码（index / db / projects / mcp / redaction / auth / ui）
 ├── test/worker.test.ts         # Vitest 单元测试与安全/同步/并发回归测试
 └── wrangler.jsonc              # Cloudflare Workers / D1 / R2 自动配额配置
 ```

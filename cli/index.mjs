@@ -567,6 +567,11 @@ async function cmdProject(sub, rest, flags) {
     const changed = localFiles.filter((f) => remoteSha.get(f.relPath) !== f.sha256);
     const deletePaths = remoteFiles.map((f) => f.relPath).filter((p) => !localPaths.has(p));
 
+    if (remoteFiles.length > 0 && changed.length === 0 && deletePaths.length === 0) {
+      console.log(`Project '${slug}' is already up to date (${localFiles.length} files).`);
+      return;
+    }
+
     const fileChunks = changed.length > 0 ? chunkArray(changed, PUSH_CHUNK_SIZE) : [[]];
     const responses = await Promise.all(
       fileChunks.map((chunk, idx) =>

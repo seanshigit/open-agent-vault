@@ -285,7 +285,7 @@ interface SyncEventRow {
   created_at: string;
 }
 
-function parseTags(raw: string): string[] {
+export function parseTags(raw: string): string[] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
