@@ -19,6 +19,8 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
     tasks: new Map<string, Record<string, unknown>>(),
     sync_events: [] as Array<Record<string, unknown>>,
   };
+  let batchCalls = 0;
+  let failNextBatch = false;
 
   const VAULT_BUCKET = {
     async put(key: string, value: string) {
@@ -36,6 +38,14 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
   } as unknown as R2Bucket;
 
   const VAULT_DB = {
+    async batch(statements: unknown[]) {
+      batchCalls += 1;
+      if (failNextBatch) {
+        failNextBatch = false;
+        throw new Error("Simulated transient D1 batch failure");
+      }
+      return statements.map(() => ({ success: true, results: [] }));
+    },
     prepare(sql: string) {
       let args: unknown[] = [];
       const stmt = {
@@ -173,6 +183,10 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
     VAULT_NAME: "Open Agent Vault" as const,
     VAULT_API_KEY: apiKey,
     _r2Store: r2Store,
+    _getBatchCalls: () => batchCalls,
+    _failNextBatch: () => {
+      failNextBatch = true;
+    },
   };
 }
 
@@ -626,5 +640,37 @@ describe("Open Agent Vault Worker", () => {
       env,
     );
     expect(okTask.status).toBe(201);
+  });
+
+  it("bootstraps D1 schema once per DB instance after auth and retries after transient failures", async () => {
+    const env = createMockEnv("tok");
+    const auth = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+
+    // Unauthenticated endpoints never trigger D1 bootstrap
+    expect((await app.request("/api/health", {}, env)).status).toBe(200);
+    expect((await app.request("/api/summary", {}, env)).status).toBe(401);
+    expect(env._getBatchCalls()).toBe(0);
+
+    // Transient failure during bootstrap does not poison the WeakMap cache
+    env._failNextBatch();
+    const failed = await app.request("/api/summary", { headers: auth }, env);
+    expect(failed.status).toBe(500);
+    expect(env._getBatchCalls()).toBe(1);
+
+    // Next authenticated request retries and succeeds
+    const ok1 = await app.request("/api/summary", { headers: auth }, env);
+    expect(ok1.status).toBe(200);
+    expect(env._getBatchCalls()).toBe(2);
+
+    // Subsequent authenticated requests reuse the memoized schema promise
+    const ok2 = await app.request("/api/items", { headers: auth }, env);
+    expect(ok2.status).toBe(200);
+    const mcpPing = await app.request(
+      "/mcp",
+      { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) },
+      env,
+    );
+    expect(mcpPing.status).toBe(200);
+    expect(env._getBatchCalls()).toBe(2);
   });
 });

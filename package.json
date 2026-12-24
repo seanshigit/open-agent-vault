@@ -10,11 +10,12 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "deploy:migrate": "wrangler d1 migrations apply VAULT_DB --remote -y && wrangler deploy",
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:migrate:local": "wrangler d1 migrations apply open-agent-vault-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply open-agent-vault-db --remote"
+    "db:migrate:local": "wrangler d1 migrations apply VAULT_DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply VAULT_DB --remote -y"
   },
   "dependencies": {
     "hono": "^4.7.0"

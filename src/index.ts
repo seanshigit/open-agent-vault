@@ -9,6 +9,7 @@ import {
   deleteMemory,
   deleteTask,
   deleteVaultItem,
+  ensureSchema,
   getVaultItem,
   getVaultSummary,
   isKind,
@@ -72,6 +73,16 @@ export function createApp() {
     c.req.path === "/api/health" ? next() : requireAuth(c, next),
   );
   app.use("/mcp", requireAuth);
+
+  // Bootstrap D1 schema once per isolate after auth succeeds so unauthenticated traffic never hits D1.
+  const ensureDb: MiddlewareHandler<{ Bindings: AppBindings }> = async (c, next) => {
+    await ensureSchema(c.env.VAULT_DB);
+    await next();
+  };
+  app.use("/api/*", async (c, next) =>
+    c.req.path === "/api/health" ? next() : ensureDb(c, next),
+  );
+  app.use("/mcp", ensureDb);
 
   app.get("/api/summary", async (c) => {
     const summary = await getVaultSummary(c.env as VaultEnv);

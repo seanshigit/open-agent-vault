@@ -17,6 +17,12 @@
   <img src="https://img.shields.io/badge/CLI-Zero--Dep%20Node%2020%2B-334155?style=flat-square&logo=node.js&logoColor=white" alt="Zero-Dep CLI" />
 </p>
 
+<p align="center">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/seanshigit/open-agent-vault">
+    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
+  </a>
+</p>
+
 ---
 
 ## 为什么做这个项目？（解决的痛点）
@@ -94,35 +100,43 @@ flowchart LR
 
 ---
 
-## 4-Step Cloudflare Deploy / 四步部署到 Cloudflare
+## Deploy to Cloudflare / 部署方式
 
-### 1. 安装依赖并登录 Wrangler
+### 方式 A（推荐）：一键部署 + 随仓库自动更新
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/seanshigit/open-agent-vault)
+
+1. 点击上方按钮，登录 Cloudflare 并授权 GitHub，Cloudflare 会自动在你的账号下**克隆仓库、创建 D1 数据库 (`open-agent-vault-db`) 与 R2 存储桶 (`open-agent-vault-files`)** 并部署 Worker。
+2. 在 Cloudflare Worker 设置中配置环境变量 Secret：`VAULT_API_KEY`（自定义一串强随机密钥）。
+3. **零配置自动建表**：首次通过鉴权的 API / MCP 请求会自动幂等初始化 D1 表结构（`ensureSchema`），无需手动跑 migration。
+4. **开启自动追更上游**：在你克隆出来的 GitHub 仓库里打开 **Actions → 启用 `Sync Upstream` 工作流**。之后每天（也可随时手动点 Run workflow）自动拉取上游 `open-agent-vault` 最新代码（保留你的 `wrangler.jsonc`），推送到你的 `main` 分支，进而自动触发 Cloudflare Workers Builds 重新部署。
+
+---
+
+### 方式 B：GitHub Actions 自动部署（Fork / 自托管）
+
+在你的仓库 **Settings → Secrets and variables → Actions** 中添加：
+
+- `CLOUDFLARE_API_TOKEN`（拥有 Workers + D1 + R2 部署权限）
+- `CLOUDFLARE_ACCOUNT_ID`
+
+之后每次推送到 `main`（或手动触发 `CI & Deploy`），工作流会自动运行 `typecheck` → `test` → `wrangler d1 migrations apply VAULT_DB --remote -y` → `wrangler deploy`。未配置密钥的 Fork 会自动跳过部署步骤，CI 依然保持绿色。
+
+---
+
+### 方式 C：本地 CLI 手动部署
 
 ```bash
 npm install
 npx wrangler login
-```
 
-### 2. 创建 D1 数据库与 R2 存储桶
-
-```bash
+# 1. 创建 D1 与 R2，并将返回的 database_id 填入 wrangler.jsonc（如需本地指定）
 npx wrangler d1 create open-agent-vault-db
 npx wrangler r2 bucket create open-agent-vault-files
-```
 
-将命令返回的 `database_id` 填入 `wrangler.jsonc` 中的 `d1_databases[0].database_id`。
-
-### 3. 执行 D1 迁移并配置私有访问密钥
-
-```bash
-npm run db:migrate:remote
+# 2. 设置私有访问密钥，执行迁移并部署
 npx wrangler secret put VAULT_API_KEY
-```
-
-### 4. 部署上线
-
-```bash
-npm run deploy
+npm run deploy:migrate
 ```
 
 部署完成后，在浏览器打开 `https://open-agent-vault.<your-subdomain>.workers.dev`，输入 `VAULT_API_KEY` 即可进入控制台。
@@ -135,7 +149,7 @@ cp .dev.vars.example .dev.vars
 npm run db:migrate:local
 npm run dev
 
-# 类型检查 + 单元测试（含安全与同步回归测试）
+# 类型检查 + 单元测试（含安全、同步与自动建表回归测试）
 npm run typecheck
 npm test
 ```
@@ -212,6 +226,9 @@ node ./cli/index.mjs task list
 
 ```text
 open-agent-vault/
+├── .github/workflows/
+│   ├── ci-deploy.yml       # CI 测试 + 可选 Cloudflare 自动迁移与部署
+│   └── sync-upstream.yml   # 下游克隆仓库每日自动同步上游更新
 ├── assets/
 │   └── banner.svg          # README 矢量头图（适配 GitHub 深/浅色模式）
 ├── cli/
@@ -219,15 +236,15 @@ open-agent-vault/
 ├── migrations/
 │   └── 0001_init.sql       # D1 数据库表结构（vault_items / memories / tasks / sync_events）
 ├── src/
-│   ├── index.ts            # Hono 路由、默认拒绝鉴权、统一错误处理
-│   ├── db.ts               # D1 + R2 持久化、路径/ID 校验与乐观锁冲突检测
+│   ├── index.ts            # Hono 路由、默认拒绝鉴权、D1 自动建表、统一错误处理
+│   ├── db.ts               # D1 + R2 持久化、幂等 schema 引导、路径/ID 校验与乐观锁冲突检测
 │   ├── mcp.ts              # JSON-RPC 2.0 MCP Server 实现
 │   ├── redaction.ts        # 密钥泄露正则扫描与 VaultSecretError 守卫
 │   ├── auth.ts             # 常量时间 Bearer Token 比对与 SHA-256 工具
 │   └── ui.ts               # 内置无构建深色 Web 控制台
 ├── test/
-│   └── worker.test.ts      # Vitest 单元测试与安全/同步回归测试
-└── wrangler.jsonc          # Cloudflare Workers / D1 / R2 配置
+│   └── worker.test.ts      # Vitest 单元测试与安全/同步/自动建表回归测试
+└── wrangler.jsonc          # Cloudflare Workers / D1 / R2 配置（兼容一键部署自动配额）
 ```
 
 ---

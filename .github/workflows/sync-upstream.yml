@@ -1,0 +1,36 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository != 'seanshigit/open-agent-vault'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync latest upstream code (preserving wrangler.jsonc and workflows)
+        run: |
+          git remote add upstream https://github.com/seanshigit/open-agent-vault.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/seanshigit/open-agent-vault.git
+          git fetch upstream main
+          git checkout upstream/main -- . ':!.github/workflows' ':!wrangler.jsonc'
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Already up to date with upstream/main."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: sync upstream open-agent-vault"
+          git push origin HEAD:main
