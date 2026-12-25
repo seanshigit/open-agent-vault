@@ -441,6 +441,51 @@ export async function cmdContext(ctx, sub, rest, flags) {
   throw new Error("Usage: oav context <save|list|get|share|export> ...");
 }
 
+export async function fetchExportBundle(ctx, cfg, includeProjects = false) {
+  const qs = includeProjects ? "?includeProjects=1&manifestOnly=1" : "?manifestOnly=1";
+  const bundle = await ctx.apiRequest(cfg, `/api/export/bundle${qs}`);
+
+  const keys = [];
+  for (const it of bundle.items || []) {
+    if (it.content === undefined && it.r2Key) keys.push(it.r2Key);
+  }
+  for (const c of bundle.contexts || []) {
+    if (c.content === undefined && c.r2Key) keys.push(c.r2Key);
+  }
+  for (const p of bundle.projects || []) {
+    for (const f of p.files || []) {
+      if (f.content === undefined && f.r2Key) keys.push(f.r2Key);
+    }
+  }
+
+  if (keys.length === 0) return bundle;
+
+  const chunks = ctx.chunkArray(keys, 25);
+  const blobResponses = await Promise.all(
+    chunks.map((chunk) =>
+      ctx.apiRequest(cfg, "/api/export/blobs", {
+        method: "POST",
+        body: JSON.stringify({ keys: chunk }),
+      }),
+    ),
+  );
+  const blobMap = {};
+  for (const br of blobResponses) Object.assign(blobMap, br.blobs || {});
+
+  for (const it of bundle.items || []) {
+    if (it.content === undefined && it.r2Key) it.content = blobMap[it.r2Key] ?? "";
+  }
+  for (const c of bundle.contexts || []) {
+    if (c.content === undefined && c.r2Key) c.content = blobMap[c.r2Key] ?? "";
+  }
+  for (const p of bundle.projects || []) {
+    for (const f of p.files || []) {
+      if (f.content === undefined && f.r2Key) f.content = blobMap[f.r2Key] ?? "";
+    }
+  }
+  return bundle;
+}
+
 export async function cmdDrive(ctx, sub, rest, flags) {
   if (sub === "detect") {
     const detected = detectAvailableDrives();
@@ -515,11 +560,12 @@ export async function cmdDrive(ctx, sub, rest, flags) {
     if (!targets.length) {
       throw new Error("Specify a configured drive name or pass --all (run 'oav drive list' to inspect).");
     }
-    const qs = flags["include-projects"] ? "?includeProjects=1" : "";
-    const bundle = await ctx.apiRequest(cfg, `/api/export/bundle${qs}`);
+    const bundle = await fetchExportBundle(ctx, cfg, Boolean(flags["include-projects"]));
     for (const drive of targets) {
       const res = await pushToDrive(drive, bundle);
-      console.log(`Pushed to drive '${drive.name}' (${drive.driver}): ${res.written} file(s) synced.`);
+      console.log(
+        `Pushed to drive '${drive.name}' (${drive.driver}): ${res.written} written${res.skipped ? `, ${res.skipped} skipped` : ""}.`,
+      );
     }
     return;
   }

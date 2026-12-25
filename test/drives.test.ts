@@ -63,6 +63,20 @@ describe("Multi-Cloud Drive Bridges (cli/drives.mjs)", () => {
       const res = writeBundleToLocalDir(driveRoot, SAMPLE_BUNDLE);
       expect(res.blocked).toBe(0);
       expect(res.written).toBe(7); // _INDEX, memories, tasks, 2 items, 1 context, 1 project file
+      expect(res.skipped).toBe(0);
+
+      // Repeat push skips all unchanged files; modifying 1 item rewrites only that 1 file
+      const noopRes = writeBundleToLocalDir(driveRoot, SAMPLE_BUNDLE);
+      expect(noopRes).toEqual({ written: 0, skipped: 7, blocked: 0 });
+      const mutated = {
+        ...SAMPLE_BUNDLE,
+        items: [
+          { ...SAMPLE_BUNDLE.items[0]!, content: "# Deploy Skill\nUpdated steps!" },
+          SAMPLE_BUNDLE.items[1]!,
+        ],
+      };
+      const incRes = writeBundleToLocalDir(driveRoot, mutated);
+      expect(incRes).toEqual({ written: 1, skipped: 6, blocked: 0 });
 
       expect(fs.readFileSync(path.join(driveRoot, "_INDEX.md"), "utf8")).toContain("oav-handoff");
       expect(fs.readFileSync(path.join(driveRoot, "memories.md"), "utf8")).toContain("Always write regression tests");
@@ -171,13 +185,31 @@ describe("Multi-Cloud Drive Bridges (cli/drives.mjs)", () => {
       pass: "s3cr3t",
     };
 
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "oav-webdav-home-"));
     try {
-      const pushRes = await pushWebDav(drive, SAMPLE_BUNDLE);
+      const pushRes = await pushWebDav(drive, SAMPLE_BUNDLE, tmpHome);
       expect(pushRes.written).toBe(7);
+      expect(pushRes.skipped).toBe(0);
       expect(methodsSeen.has("MKCOL")).toBe(true);
       expect(methodsSeen.has("PUT")).toBe(true);
       expect(store.get("/dav/_INDEX.md")).toContain("Open Agent Vault");
       expect(store.get("/dav/contexts/oav-handoff.md")).toContain("OAV Architecture Handoff");
+
+      // Repeat WebDAV push skips unchanged files via manifest
+      const noopWebDav = await pushWebDav(drive, SAMPLE_BUNDLE, tmpHome);
+      expect(noopWebDav).toEqual({ written: 0, skipped: 7, blocked: 0 });
+
+      // Modifying 1 item uploads only that 1 file
+      const mutated = {
+        ...SAMPLE_BUNDLE,
+        items: [
+          { ...SAMPLE_BUNDLE.items[0]!, content: "# Deploy Skill\nDelta!" },
+          SAMPLE_BUNDLE.items[1]!,
+        ],
+      };
+      const incWebDav = await pushWebDav(drive, mutated, tmpHome);
+      expect(incWebDav).toEqual({ written: 1, skipped: 6, blocked: 0 });
+      expect(store.get("/dav/skills/deploy/SKILL.md")).toContain("Delta!");
 
       const pulled = (await pullWebDavContexts(drive)) as Array<{ slug: string; content: string }>;
       expect(methodsSeen.has("PROPFIND")).toBe(true);
@@ -189,6 +221,7 @@ describe("Multi-Cloud Drive Bridges (cli/drives.mjs)", () => {
       });
     } finally {
       server.close();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 

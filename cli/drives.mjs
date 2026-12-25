@@ -1,10 +1,54 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const VALID_DRIVE_NAME = /^[a-zA-Z0-9._-]{1,64}$/;
 export const VALID_DRIVERS = new Set(["local", "webdav", "rclone", "aliyunpan", "baidupcs"]);
+const WEBDAV_CONCURRENCY = 6;
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+async function fetchWithRetry(url, options = {}, { maxRetries = 2, baseDelayMs = 120 } = {}) {
+  const timeoutMs = Number(process.env.OAV_TIMEOUT_MS) || 15_000;
+  let lastErr;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const res = await fetch(url, {
+        ...options,
+        signal: options.signal ?? AbortSignal.timeout(timeoutMs),
+      });
+      if (!RETRYABLE_STATUSES.has(res.status) || attempt === maxRetries) {
+        return res;
+      }
+      await res.text().catch(() => {});
+    } catch (err) {
+      lastErr = err;
+      if (attempt === maxRetries) throw err;
+    }
+    const delay = baseDelayMs * (attempt + 1) + Math.floor(Math.random() * 40);
+    await new Promise((r) => setTimeout(r, delay));
+  }
+  throw lastErr;
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
 
 export function validateDriveName(name) {
   if (typeof name !== "string" || !VALID_DRIVE_NAME.test(name) || name === "." || name === "..") {
@@ -234,6 +278,7 @@ export function writeBundleToLocalDir(rootDir, bundle) {
   fs.mkdirSync(absRoot, { recursive: true });
   const files = renderBundleToFiles(bundle);
   let written = 0;
+  let skipped = 0;
   let blocked = 0;
 
   for (const f of files) {
@@ -242,11 +287,22 @@ export function writeBundleToLocalDir(rootDir, bundle) {
       blocked += 1;
       continue;
     }
+    if (fs.existsSync(dest)) {
+      try {
+        const existing = fs.readFileSync(dest, "utf8");
+        if (existing === f.content) {
+          skipped += 1;
+          continue;
+        }
+      } catch {
+        // Fall through and rewrite if unreadable
+      }
+    }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, f.content, "utf8");
     written += 1;
   }
-  return { written, blocked };
+  return { written, skipped, blocked };
 }
 
 export function readContextsFromLocalDir(rootDir) {
@@ -287,30 +343,77 @@ function joinWebDavUrl(baseUrl, relPath) {
   return `${cleanBase}/${encoded}`;
 }
 
-export async function pushWebDav(drive, bundle) {
+function getWebDavManifestPath(driveUrl, homeDir) {
+  const hash = sha256Hex(String(driveUrl).replace(/\/+$/, "")).slice(0, 16);
+  return path.join(homeDir, ".open-agent-vault-mirrors", `webdav-${hash}.json`);
+}
+
+function loadWebDavManifest(manifestPath) {
+  if (!fs.existsSync(manifestPath)) return { files: {}, dirs: [] };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    return {
+      files: parsed && typeof parsed.files === "object" && parsed.files ? parsed.files : {},
+      dirs: Array.isArray(parsed?.dirs) ? parsed.dirs : [],
+    };
+  } catch {
+    return { files: {}, dirs: [] };
+  }
+}
+
+function saveWebDavManifest(manifestPath, manifest) {
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+}
+
+export async function pushWebDav(drive, bundle, homeDir = os.homedir()) {
   if (!drive.url) throw new Error("WebDAV drive requires 'url'");
   const headers = webDavHeaders(drive);
   const files = renderBundleToFiles(bundle);
-  const createdDirs = new Set();
+  const manifestPath = getWebDavManifestPath(drive.url, homeDir);
+  const prevManifest = loadWebDavManifest(manifestPath);
+  const createdDirs = new Set(prevManifest.dirs);
+  const nextFiles = { ...prevManifest.files };
 
-  async function ensureDir(relDir) {
-    const parts = relDir.split("/").filter(Boolean);
+  const toUpload = [];
+  let skipped = 0;
+  for (const f of files) {
+    const hash = sha256Hex(f.content);
+    if (prevManifest.files[f.relPath] === hash) {
+      skipped += 1;
+    } else {
+      toUpload.push({ ...f, hash });
+    }
+  }
+
+  // Create any missing parent directories level-by-level in parallel
+  const dirsByDepth = new Map();
+  for (const f of toUpload) {
+    const dir = path.posix.dirname(f.relPath);
+    if (!dir || dir === ".") continue;
+    const parts = dir.split("/").filter(Boolean);
     let acc = "";
-    for (const part of parts) {
-      acc = acc ? `${acc}/${part}` : part;
+    for (let depth = 0; depth < parts.length; depth += 1) {
+      acc = acc ? `${acc}/${parts[depth]}` : parts[depth];
       if (createdDirs.has(acc)) continue;
-      const res = await fetch(joinWebDavUrl(drive.url, acc), { method: "MKCOL", headers });
+      if (!dirsByDepth.has(depth)) dirsByDepth.set(depth, new Set());
+      dirsByDepth.get(depth).add(acc);
+    }
+  }
+
+  for (const depth of Array.from(dirsByDepth.keys()).sort((a, b) => a - b)) {
+    const levelDirs = Array.from(dirsByDepth.get(depth));
+    await runWithConcurrency(levelDirs, WEBDAV_CONCURRENCY, async (acc) => {
+      const res = await fetchWithRetry(joinWebDavUrl(drive.url, acc), { method: "MKCOL", headers });
       if (!res.ok && res.status !== 405 && res.status !== 301 && res.status !== 409) {
         throw new Error(`WebDAV MKCOL ${acc} failed: HTTP ${res.status}`);
       }
       createdDirs.add(acc);
-    }
+    });
   }
 
-  for (const f of files) {
-    const dir = path.posix.dirname(f.relPath);
-    if (dir && dir !== ".") await ensureDir(dir);
-    const res = await fetch(joinWebDavUrl(drive.url, f.relPath), {
+  await runWithConcurrency(toUpload, WEBDAV_CONCURRENCY, async (f) => {
+    const res = await fetchWithRetry(joinWebDavUrl(drive.url, f.relPath), {
       method: "PUT",
       headers: { ...headers, "Content-Type": "text/markdown; charset=utf-8" },
       body: f.content,
@@ -318,15 +421,25 @@ export async function pushWebDav(drive, bundle) {
     if (!res.ok) {
       throw new Error(`WebDAV PUT ${f.relPath} failed: HTTP ${res.status}`);
     }
+    nextFiles[f.relPath] = f.hash;
+  });
+
+  if (toUpload.length > 0) {
+    saveWebDavManifest(manifestPath, {
+      url: drive.url,
+      files: nextFiles,
+      dirs: Array.from(createdDirs),
+    });
   }
-  return { written: files.length, blocked: 0 };
+
+  return { written: toUpload.length, skipped, blocked: 0 };
 }
 
 export async function pullWebDavContexts(drive) {
   if (!drive.url) throw new Error("WebDAV drive requires 'url'");
   const headers = webDavHeaders(drive);
   const ctxUrl = joinWebDavUrl(drive.url, "contexts");
-  const propRes = await fetch(ctxUrl, {
+  const propRes = await fetchWithRetry(ctxUrl, {
     method: "PROPFIND",
     headers: { ...headers, Depth: "1" },
   });
@@ -349,15 +462,15 @@ export async function pullWebDavContexts(drive) {
   }
 
   const contexts = [];
-  for (const fileName of mdNames) {
+  await runWithConcurrency(Array.from(mdNames), WEBDAV_CONCURRENCY, async (fileName) => {
     const slug = fileName.slice(0, -3);
-    const getRes = await fetch(joinWebDavUrl(drive.url, `contexts/${fileName}`), {
+    const getRes = await fetchWithRetry(joinWebDavUrl(drive.url, `contexts/${fileName}`), {
       method: "GET",
       headers,
     });
-    if (!getRes.ok) continue;
+    if (!getRes.ok) return;
     contexts.push(parseContextMarkdown(slug, await getRes.text()));
-  }
+  });
   return contexts;
 }
 
@@ -401,7 +514,7 @@ export async function pushToDrive(drive, bundle, homeDir = os.homedir()) {
     return writeBundleToLocalDir(expandHome(drive.path, homeDir), bundle);
   }
   if (drive.driver === "webdav") {
-    return pushWebDav(drive, bundle);
+    return pushWebDav(drive, bundle, homeDir);
   }
   const mirrorDir = getMirrorDir(drive.name, homeDir);
   const res = writeBundleToLocalDir(mirrorDir, bundle);

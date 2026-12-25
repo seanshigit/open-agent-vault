@@ -16,6 +16,7 @@ import {
   upsertVaultItem,
   type VaultEnv,
 } from "./db";
+import { hasScope, recordAudit, type AuthPrincipal } from "./platform";
 import { getProjectFile, listProjects, searchProjectFiles } from "./projects";
 import { VaultSecretError, assertNoSecrets } from "./redaction";
 
@@ -232,9 +233,37 @@ function asStringArray(value: unknown): string[] | undefined {
   return value.filter((x): x is string => typeof x === "string");
 }
 
+const MCP_READ_TOOLS = new Set([
+  "vault_list_items",
+  "vault_get_item",
+  "memory_search",
+  "task_list",
+  "context_list",
+  "context_get",
+  "project_list",
+]);
+const MCP_WRITE_TOOLS = new Set([
+  "vault_put_item",
+  "memory_save",
+  "task_log",
+  "context_save",
+]);
+
+function requiredMcpScope(toolName: string | undefined, args: Record<string, unknown>): string | null {
+  if (!toolName) return null;
+  if (MCP_READ_TOOLS.has(toolName)) return "read";
+  if (MCP_WRITE_TOOLS.has(toolName)) return "write";
+  if (toolName === "project_search" || toolName === "project_get_file") {
+    const project = asString(args.project)?.trim();
+    return project ? `project:${project}:read` : "read";
+  }
+  return null;
+}
+
 export async function handleMcpRequest(
   env: VaultEnv,
   req: JsonRpcRequest,
+  auth: AuthPrincipal = { actor: "master", scopes: ["admin"] },
 ): Promise<JsonRpcResponse | null> {
   const id = req.id ?? null;
 
@@ -268,6 +297,15 @@ export async function handleMcpRequest(
   if (req.method === "tools/call") {
     const toolName = asString(req.params?.name);
     const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
+
+    const reqScope = requiredMcpScope(toolName, args);
+    if (reqScope && !hasScope(auth.scopes, reqScope)) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: textResult("Forbidden: insufficient token scope", true),
+      };
+    }
 
     try {
       switch (toolName) {
@@ -309,6 +347,11 @@ export async function handleMcpRequest(
             targetPath: asString(args.targetPath),
             tags: asStringArray(args.tags),
             sourceDevice: "mcp",
+            audit: {
+              actor: auth.actor,
+              action: "mcp.vault_put_item",
+              resource: `${args.kind}/${args.slug}`,
+            },
           });
           return { jsonrpc: "2.0", id, result: textResult(saved) };
         }
@@ -325,6 +368,11 @@ export async function handleMcpRequest(
             tags: asStringArray(args.tags),
             importance: asNumber(args.importance),
             sourceAgent: asString(args.sourceAgent) || "mcp",
+          });
+          await recordAudit(env, {
+            actor: auth.actor,
+            action: "mcp.memory_save",
+            resource: `memory/${memory.id}`,
           });
           return { jsonrpc: "2.0", id, result: textResult(memory) };
         }
@@ -353,6 +401,11 @@ export async function handleMcpRequest(
             project: asString(args.project),
             tags: asStringArray(args.tags),
             sourceAgent: asString(args.sourceAgent) || "mcp",
+          });
+          await recordAudit(env, {
+            actor: auth.actor,
+            action: "mcp.task_log",
+            resource: `task/${task.id}`,
           });
           return { jsonrpc: "2.0", id, result: textResult(task) };
         }
@@ -417,6 +470,11 @@ export async function handleMcpRequest(
             sourceAgent: asString(args.sourceAgent) || "mcp",
             tags: asStringArray(args.tags),
             allowSecrets: false,
+          });
+          await recordAudit(env, {
+            actor: auth.actor,
+            action: "mcp.context_save",
+            resource: `context/${slug}`,
           });
           return { jsonrpc: "2.0", id, result: textResult(saved) };
         }

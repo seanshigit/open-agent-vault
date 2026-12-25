@@ -355,4 +355,86 @@ describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallb
     expect(html).toContain('id="e2eeDecryptBtn"');
     expect(html).not.toContain("onclick=");
   });
+
+  it("enforces scoped RBAC & audit logging on /mcp and supports manifestOnly + chunked /api/export/blobs", async () => {
+    const env = createPlatformMockEnv();
+    const adminAuth = { Authorization: "Bearer master-secret-key", "Content-Type": "application/json" };
+
+    const mkTok = async (name: string, scopes: string[]) => {
+      const r = await app.request(
+        "/api/tokens",
+        { method: "POST", headers: adminAuth, body: JSON.stringify({ name, scopes }) },
+        env,
+      );
+      return ((await r.json()) as { rawToken: string }).rawToken;
+    };
+
+    const readTok = await mkTok("r", ["read"]);
+    const alphaTok = await mkTok("a", ["project:alpha"]);
+    const whTok = await mkTok("w", ["webhook"]);
+    const writeTok = await mkTok("rw", ["read", "write"]);
+
+    const mcpCall = async (tok: string, name: string, args: Record<string, unknown>) => {
+      const r = await app.request(
+        "/mcp",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        },
+        env,
+      );
+      return (await r.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    };
+
+    // Unauthorized MCP calls blocked
+    expect((await mcpCall(readTok, "vault_put_item", { kind: "rule", slug: "x.md", content: "hi" })).result.isError).toBe(true);
+    expect((await mcpCall(alphaTok, "project_get_file", { project: "beta", path: "a.ts" })).result.isError).toBe(true);
+    expect((await mcpCall(whTok, "vault_list_items", {})).result.isError).toBe(true);
+
+    // Authorized MCP write succeeds and writes audit_logs
+    const okWrite = await mcpCall(writeTok, "vault_put_item", { kind: "rule", slug: "mcp-ok.md", content: "# MCP OK" });
+    expect(okWrite.result.isError).toBe(false);
+
+    const audit = (await (await app.request("/api/audit?limit=20", { headers: adminAuth }, env)).json()) as {
+      logs: Array<{ actor: string; action: string }>;
+    };
+    expect(audit.logs.some((l) => l.actor === "token:rw" && l.action === "mcp.vault_put_item")).toBe(true);
+
+    // Chunked export: manifestOnly=1 returns metadata + r2Key without content, POST /api/export/blobs fetches blobs
+    const manifestRes = await app.request(
+      "/api/export/bundle?manifestOnly=1",
+      { headers: { Authorization: `Bearer ${readTok}` } },
+      env,
+    );
+    expect(manifestRes.status).toBe(200);
+    const manifest = (await manifestRes.json()) as { manifestOnly: boolean; items: Array<{ r2Key: string; content?: string }> };
+    expect(manifest.manifestOnly).toBe(true);
+    expect(manifest.items[0]?.r2Key).toBe("rule/mcp-ok.md");
+    expect(manifest.items[0]?.content).toBeUndefined();
+
+    const blobsRes = await app.request(
+      "/api/export/blobs",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${readTok}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ keys: ["rule/mcp-ok.md"] }),
+      },
+      env,
+    );
+    expect(blobsRes.status).toBe(200);
+    expect(await blobsRes.json()).toEqual({ blobs: { "rule/mcp-ok.md": "# MCP OK" } });
+
+    // >25 keys rejected with 400
+    const tooMany = await app.request(
+      "/api/export/blobs",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${readTok}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ keys: Array.from({ length: 26 }, (_, i) => `rule/k${i}.md`) }),
+      },
+      env,
+    );
+    expect(tooMany.status).toBe(400);
+  });
 });

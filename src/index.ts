@@ -38,7 +38,7 @@ import {
   revokeContextShare,
   upsertContext,
 } from "./contexts";
-import { exportVaultBundle } from "./export";
+import { exportVaultBlobs, exportVaultBundle } from "./export";
 import { handleMcpRequest } from "./mcp";
 import {
   authenticateScopedToken,
@@ -197,7 +197,7 @@ export function createApp() {
         const denied = checkScope(c, `project:${decodeURIComponent(seg)}:${mode}`);
         if (denied) return denied;
       }
-    } else if (method === "GET" || path === "/api/sync/pull") {
+    } else if (method === "GET" || path === "/api/sync/pull" || path === "/api/export/blobs") {
       const denied = checkScope(c, "read");
       if (denied) return denied;
     } else {
@@ -214,10 +214,18 @@ export function createApp() {
 
   app.get("/api/export/bundle", async (c) => {
     const inc = c.req.query("includeProjects");
+    const manifest = c.req.query("manifestOnly");
     const bundle = await exportVaultBundle(c.env as VaultEnv, {
       includeProjects: inc === "1" || inc === "true",
+      manifestOnly: manifest === "1" || manifest === "true",
     });
     return c.json(bundle);
+  });
+
+  app.post("/api/export/blobs", async (c) => {
+    const body = await c.req.json<{ keys?: string[] }>();
+    const blobs = await exportVaultBlobs(c.env as VaultEnv, body.keys ?? []);
+    return c.json({ blobs });
   });
 
   app.get("/api/items", async (c) => {
@@ -706,7 +714,7 @@ export function createApp() {
 
   app.post("/mcp", async (c) => {
     const payload = await c.req.json();
-    const response = await handleMcpRequest(c.env as VaultEnv, payload);
+    const response = await handleMcpRequest(c.env as VaultEnv, payload, c.get("auth"));
     if (response === null) {
       return c.body(null, 202);
     }

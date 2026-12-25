@@ -1,11 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error -- CLI modules are plain ESM JS
+import { fetchExportBundle } from "../cli/commands.mjs";
+// @ts-expect-error -- CLI modules are plain ESM JS
 import { E2EE_PREFIX, decryptContent, encryptContent, isEncryptedEnvelope, resolvePassphrase } from "../cli/e2ee.mjs";
+// @ts-expect-error -- CLI modules are plain ESM JS
+import { apiRequest } from "../cli/index.mjs";
 // @ts-expect-error -- CLI modules are plain ESM JS
 import { SUPPORTED_TARGETS, compileAllTargets, compileRulesForTarget, parseSessionTranscript, redactSecrets, syncCompiledRules } from "../cli/adapters.mjs";
 // @ts-expect-error -- CLI modules are plain ESM JS
@@ -225,6 +230,94 @@ describe("Debounced Watch & LaunchAgent Daemon (cli/watch.mjs) + Packaging", () 
     const help = execFileSync(process.execPath, [path.resolve("cli/index.mjs")], { encoding: "utf8" });
     for (const cmd of ["watch", "daemon", "rules", "capture", "history", "revert", "audit", "token", "--e2ee"]) {
       expect(help).toContain(cmd);
+    }
+  });
+});
+
+describe("CLI Hardening: Chunked Export & HTTP Retry/Timeout", () => {
+  it("fetches manifestOnly export and hydrates >25 blobs in chunks of <=25", async () => {
+    const blobCalls: string[][] = [];
+    const items = Array.from({ length: 30 }, (_, i) => ({
+      kind: "skill",
+      slug: `s${i}/SKILL.md`,
+      r2Key: `skill/s${i}/SKILL.md`,
+    }));
+    const ctx = {
+      chunkArray: <T>(arr: T[], size: number) => {
+        const out: T[][] = [];
+        for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+        return out;
+      },
+      apiRequest: async (_cfg: unknown, ep: string, opts?: { body?: string }) => {
+        if (ep.startsWith("/api/export/bundle")) {
+          expect(ep).toContain("manifestOnly=1");
+          expect(ep).toContain("includeProjects=1");
+          return { items, contexts: [], projects: [], memories: [], tasks: [] };
+        }
+        if (ep === "/api/export/blobs") {
+          const { keys } = JSON.parse(opts?.body || "{}") as { keys: string[] };
+          blobCalls.push(keys);
+          const blobs: Record<string, string> = {};
+          for (const k of keys) blobs[k] = `content-for-${k}`;
+          return { blobs };
+        }
+        throw new Error(`Unexpected endpoint: ${ep}`);
+      },
+    };
+
+    const bundle = await fetchExportBundle(ctx, { url: "http://mock", token: "tok" }, true);
+    expect(blobCalls).toHaveLength(2);
+    expect(blobCalls[0]).toHaveLength(25);
+    expect(blobCalls[1]).toHaveLength(5);
+    expect(bundle.items[0].content).toBe("content-for-skill/s0/SKILL.md");
+    expect(bundle.items[29].content).toBe("content-for-skill/s29/SKILL.md");
+  });
+
+  it("retries transient 503/429 responses and never retries 400/403", async () => {
+    const attempts = { s503: 0, s429: 0, s400: 0 };
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/flaky503") {
+        attempts.s503 += 1;
+        if (attempts.s503 === 1) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unavailable" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === "/api/flaky429") {
+        attempts.s429 += 1;
+        if (attempts.s429 === 1) {
+          res.writeHead(429, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "rate limited" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      attempts.s400 += 1;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "bad input" }));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const cfg = { url: `http://127.0.0.1:${port}`, token: "test-tok" };
+
+    try {
+      expect(await apiRequest(cfg, "/api/flaky503")).toEqual({ ok: true });
+      expect(attempts.s503).toBe(2);
+
+      expect(await apiRequest(cfg, "/api/flaky429")).toEqual({ ok: true });
+      expect(attempts.s429).toBe(2);
+
+      await expect(apiRequest(cfg, "/api/bad400")).rejects.toThrow("400 bad input");
+      expect(attempts.s400).toBe(1);
+    } finally {
+      server.close();
     }
   });
 });

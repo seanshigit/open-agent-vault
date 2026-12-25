@@ -228,9 +228,37 @@ function parseFlags(argv) {
   return { positionals, flags };
 }
 
-async function apiRequest(cfg, endpoint, options = {}) {
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+
+export async function fetchWithRetry(url, options = {}, retryOpts = {}) {
+  const maxRetries = retryOpts.maxRetries ?? 2;
+  const baseDelayMs = retryOpts.baseDelayMs ?? 120;
+  const timeoutMs = Number(process.env.OAV_TIMEOUT_MS) || retryOpts.timeoutMs || 15_000;
+  let lastErr;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const res = await fetch(url, {
+        ...options,
+        signal: options.signal ?? AbortSignal.timeout(timeoutMs),
+      });
+      if (!RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === maxRetries) {
+        return res;
+      }
+      await res.text().catch(() => {});
+    } catch (err) {
+      lastErr = err;
+      if (attempt === maxRetries) throw err;
+    }
+    const delay = baseDelayMs * (attempt + 1) + Math.floor(Math.random() * 40);
+    await new Promise((r) => setTimeout(r, delay));
+  }
+  throw lastErr;
+}
+
+export async function apiRequest(cfg, endpoint, options = {}) {
   const base = cfg.url.replace(/\/+$/, "");
-  const res = await fetch(`${base}${endpoint}`, {
+  const res = await fetchWithRetry(`${base}${endpoint}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -245,7 +273,7 @@ async function apiRequest(cfg, endpoint, options = {}) {
 
 async function apiTextRequest(cfg, endpoint, options = {}) {
   const base = cfg.url.replace(/\/+$/, "");
-  const res = await fetch(`${base}${endpoint}`, {
+  const res = await fetchWithRetry(`${base}${endpoint}`, {
     ...options,
     headers: {
       Authorization: `Bearer ${cfg.token}`,

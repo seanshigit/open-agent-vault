@@ -3,7 +3,10 @@ import {
   VaultInputError,
   VaultStorageError,
   clampLimit,
+  isFtsAvailable,
+  markFtsUnavailable,
   parseTags,
+  sanitizeFtsQuery,
   type VaultEnv,
 } from "./db";
 import { assertNoSecrets } from "./redaction";
@@ -131,14 +134,8 @@ export async function listContexts(
 ): Promise<ContextMeta[]> {
   const limit = clampLimit(opts.limit);
 
-  if (opts.query?.trim()) {
-    const ftsQuery = opts.query
-      .trim()
-      .split(/\s+/)
-      .map((t) => t.replace(/["'()*^:]/g, ""))
-      .filter(Boolean)
-      .map((t) => `"${t}"`)
-      .join(" ");
+  if (opts.query?.trim() && isFtsAvailable(env.VAULT_DB)) {
+    const ftsQuery = sanitizeFtsQuery(opts.query);
     if (ftsQuery) {
       try {
         const extra: string[] = [];
@@ -164,7 +161,7 @@ export async function listContexts(
           return ftsRes.results.map(mapContextRow);
         }
       } catch {
-        // Fallback to LIKE
+        markFtsUnavailable(env.VAULT_DB);
       }
     }
   }

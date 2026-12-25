@@ -268,19 +268,56 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens (token_hash)`,
 ] as const;
 
+const FTS_SCHEMA_STATEMENTS = [
+  `CREATE VIRTUAL TABLE IF NOT EXISTS vault_items_fts USING fts5(item_id UNINDEXED, kind UNINDEXED, slug, title, tags, preview)`,
+  `CREATE TRIGGER IF NOT EXISTS trg_vault_items_fts_ai AFTER INSERT ON vault_items BEGIN INSERT INTO vault_items_fts (item_id, kind, slug, title, tags, preview) VALUES (new.id, new.kind, new.slug, new.title, new.tags, new.preview); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_vault_items_fts_ad AFTER DELETE ON vault_items BEGIN DELETE FROM vault_items_fts WHERE item_id = old.id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_vault_items_fts_au AFTER UPDATE ON vault_items BEGIN DELETE FROM vault_items_fts WHERE item_id = old.id; INSERT INTO vault_items_fts (item_id, kind, slug, title, tags, preview) VALUES (new.id, new.kind, new.slug, new.title, new.tags, new.preview); END`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(mem_id UNINDEXED, category, content, tags)`,
+  `CREATE TRIGGER IF NOT EXISTS trg_memories_fts_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts (mem_id, category, content, tags) VALUES (new.id, new.category, new.content, new.tags); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_memories_fts_ad AFTER DELETE ON memories BEGIN DELETE FROM memories_fts WHERE mem_id = old.id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_memories_fts_au AFTER UPDATE ON memories BEGIN DELETE FROM memories_fts WHERE mem_id = old.id; INSERT INTO memories_fts (mem_id, category, content, tags) VALUES (new.id, new.category, new.content, new.tags); END`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS contexts_fts USING fts5(ctx_id UNINDEXED, slug, title, summary, tags, preview)`,
+  `CREATE TRIGGER IF NOT EXISTS trg_contexts_fts_ai AFTER INSERT ON contexts BEGIN INSERT INTO contexts_fts (ctx_id, slug, title, summary, tags, preview) VALUES (new.id, new.slug, new.title, new.summary, new.tags, new.preview); END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_contexts_fts_ad AFTER DELETE ON contexts BEGIN DELETE FROM contexts_fts WHERE ctx_id = old.id; END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_contexts_fts_au AFTER UPDATE ON contexts BEGIN DELETE FROM contexts_fts WHERE ctx_id = old.id; INSERT INTO contexts_fts (ctx_id, slug, title, summary, tags, preview) VALUES (new.id, new.slug, new.title, new.summary, new.tags, new.preview); END`,
+] as const;
+
 const schemaReady = new WeakMap<D1Database, Promise<void>>();
+const ftsAvailable = new WeakMap<D1Database, boolean>();
+
+export function isFtsAvailable(db: D1Database): boolean {
+  return ftsAvailable.get(db) !== false;
+}
+
+export function markFtsUnavailable(db: D1Database): void {
+  ftsAvailable.set(db, false);
+}
 
 /**
- * Idempotently bootstraps D1 tables and indexes once per D1Database instance,
- * enabling zero-config "Deploy to Cloudflare" deployments without manual migrations.
+ * Idempotently bootstraps D1 tables, indexes, and FTS5 virtual tables/triggers
+ * in 1 D1 batch per D1Database instance (falling back to core tables if FTS5 is unavailable).
  */
 export function ensureSchema(db: D1Database): Promise<void> {
   let ready = schemaReady.get(db);
   if (!ready) {
     ready = db
-      .batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)))
-      .then(() => undefined)
-      .catch((err) => {
+      .batch([...SCHEMA_STATEMENTS, ...FTS_SCHEMA_STATEMENTS].map((sql) => db.prepare(sql)))
+      .then(() => {
+        ftsAvailable.set(db, true);
+      })
+      .catch(async (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/fts5|virtual\s+table/i.test(msg)) {
+          try {
+            await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+            ftsAvailable.set(db, false);
+            return;
+          } catch (coreErr) {
+            schemaReady.delete(db);
+            throw coreErr;
+          }
+        }
         schemaReady.delete(db);
         throw err;
       });
@@ -406,12 +443,9 @@ export function normalizeSlug(slug: string): string {
 const COMPACT_ITEM_COLUMNS =
   "id, kind, slug, title, target_path, tags, sha256, size_bytes, r2_key, source_device, version, updated_at, created_at";
 
-function sanitizeFtsQuery(raw: string): string {
-  const tokens = raw
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.replace(/["'()*^:]/g, ""))
-    .filter(Boolean);
+export function sanitizeFtsQuery(raw: string): string {
+  const tokens = raw.trim().match(/[A-Za-z0-9_\u4e00-\u9fff]+/g);
+  if (!tokens || tokens.length === 0) return "";
   return tokens.map((t) => `"${t}"`).join(" ");
 }
 
@@ -422,7 +456,7 @@ export async function listVaultItems(
   const limit = clampLimit(opts.limit);
   const cols = opts.compact ? COMPACT_ITEM_COLUMNS : "*";
 
-  if (opts.query?.trim()) {
+  if (opts.query?.trim() && isFtsAvailable(env.VAULT_DB)) {
     const ftsQuery = sanitizeFtsQuery(opts.query);
     if (ftsQuery) {
       try {
@@ -443,7 +477,7 @@ export async function listVaultItems(
           return ftsRes.results.map(mapItemRow);
         }
       } catch {
-        // Fallback to LIKE search when FTS5 virtual table is unavailable (e.g. mock D1)
+        markFtsUnavailable(env.VAULT_DB);
       }
     }
   }
@@ -912,7 +946,7 @@ export async function listMemories(
 ): Promise<MemoryRecord[]> {
   const limit = clampLimit(opts.limit);
 
-  if (opts.query?.trim()) {
+  if (opts.query?.trim() && isFtsAvailable(env.VAULT_DB)) {
     const ftsQuery = sanitizeFtsQuery(opts.query);
     if (ftsQuery) {
       try {
@@ -932,7 +966,7 @@ export async function listMemories(
           return ftsRes.results.map(mapMemoryRow);
         }
       } catch {
-        // Fallback to LIKE
+        markFtsUnavailable(env.VAULT_DB);
       }
     }
   }
