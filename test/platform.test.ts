@@ -425,6 +425,26 @@ describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallb
     expect(blobsRes.status).toBe(200);
     expect(await blobsRes.json()).toEqual({ blobs: { "rule/mcp-ok.md": "# MCP OK" } });
 
+    // webhook and project:alpha tokens are blocked (403) on /api/export/bundle and /api/export/blobs
+    for (const deniedTok of [whTok, alphaTok]) {
+      expect(
+        (await app.request("/api/export/bundle?manifestOnly=1", { headers: { Authorization: `Bearer ${deniedTok}` } }, env)).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request(
+            "/api/export/blobs",
+            {
+              method: "POST",
+              headers: { Authorization: `Bearer ${deniedTok}`, "Content-Type": "application/json" },
+              body: JSON.stringify({ keys: ["rule/mcp-ok.md"] }),
+            },
+            env,
+          )
+        ).status,
+      ).toBe(403);
+    }
+
     // >25 keys rejected with 400
     const tooMany = await app.request(
       "/api/export/blobs",

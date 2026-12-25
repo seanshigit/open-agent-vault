@@ -186,7 +186,6 @@ function renderIndexMarkdown(bundle) {
   const lines = [
     `# ${bundle.vaultName || "Open Agent Vault"} — Portable AI Index`,
     "",
-    `- Exported: \`${bundle.exportedAt || new Date().toISOString()}\``,
     `- Assets: **${(bundle.items || []).length}** · Contexts: **${(bundle.contexts || []).length}** · Memories: **${(bundle.memories || []).length}** · Tasks: **${(bundle.tasks || []).length}**${bundle.projects ? ` · Projects: **${bundle.projects.length}**` : ""}`,
     "",
     "## Quick Links",
@@ -373,13 +372,14 @@ export async function pushWebDav(drive, bundle, homeDir = os.homedir()) {
   const manifestPath = getWebDavManifestPath(drive.url, homeDir);
   const prevManifest = loadWebDavManifest(manifestPath);
   const createdDirs = new Set(prevManifest.dirs);
-  const nextFiles = { ...prevManifest.files };
+  const nextFiles = {};
 
   const toUpload = [];
   let skipped = 0;
   for (const f of files) {
     const hash = sha256Hex(f.content);
     if (prevManifest.files[f.relPath] === hash) {
+      nextFiles[f.relPath] = hash;
       skipped += 1;
     } else {
       toUpload.push({ ...f, hash });
@@ -424,7 +424,8 @@ export async function pushWebDav(drive, bundle, homeDir = os.homedir()) {
     nextFiles[f.relPath] = f.hash;
   });
 
-  if (toUpload.length > 0) {
+  const pruned = Object.keys(prevManifest.files).length !== Object.keys(nextFiles).length;
+  if (toUpload.length > 0 || pruned) {
     saveWebDavManifest(manifestPath, {
       url: drive.url,
       files: nextFiles,

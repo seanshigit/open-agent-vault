@@ -65,8 +65,11 @@ describe("Multi-Cloud Drive Bridges (cli/drives.mjs)", () => {
       expect(res.written).toBe(7); // _INDEX, memories, tasks, 2 items, 1 context, 1 project file
       expect(res.skipped).toBe(0);
 
-      // Repeat push skips all unchanged files; modifying 1 item rewrites only that 1 file
-      const noopRes = writeBundleToLocalDir(driveRoot, SAMPLE_BUNDLE);
+      // Repeat push with newer exportedAt timestamp still skips all unchanged files (deterministic _INDEX.md)
+      const noopRes = writeBundleToLocalDir(driveRoot, {
+        ...SAMPLE_BUNDLE,
+        exportedAt: "2026-12-26T00:00:00.000Z",
+      });
       expect(noopRes).toEqual({ written: 0, skipped: 7, blocked: 0 });
       const mutated = {
         ...SAMPLE_BUNDLE,
@@ -195,8 +198,12 @@ describe("Multi-Cloud Drive Bridges (cli/drives.mjs)", () => {
       expect(store.get("/dav/_INDEX.md")).toContain("Open Agent Vault");
       expect(store.get("/dav/contexts/oav-handoff.md")).toContain("OAV Architecture Handoff");
 
-      // Repeat WebDAV push skips unchanged files via manifest
-      const noopWebDav = await pushWebDav(drive, SAMPLE_BUNDLE, tmpHome);
+      // Repeat WebDAV push with newer exportedAt skips all unchanged files via manifest
+      const noopWebDav = await pushWebDav(
+        drive,
+        { ...SAMPLE_BUNDLE, exportedAt: "2026-12-26T00:00:00.000Z" },
+        tmpHome,
+      );
       expect(noopWebDav).toEqual({ written: 0, skipped: 7, blocked: 0 });
 
       // Modifying 1 item uploads only that 1 file
@@ -210,6 +217,16 @@ describe("Multi-Cloud Drive Bridges (cli/drives.mjs)", () => {
       const incWebDav = await pushWebDav(drive, mutated, tmpHome);
       expect(incWebDav).toEqual({ written: 1, skipped: 6, blocked: 0 });
       expect(store.get("/dav/skills/deploy/SKILL.md")).toContain("Delta!");
+
+      // Removing an item prunes its stale key from the persisted WebDAV manifest
+      const shrunk = { ...mutated, items: [mutated.items[0]!] };
+      const prunedWebDav = await pushWebDav(drive, shrunk, tmpHome);
+      expect(prunedWebDav.written).toBe(1); // _INDEX.md updated
+      const mirrorDir = path.join(tmpHome, ".open-agent-vault-mirrors");
+      const manifestFile = fs.readdirSync(mirrorDir).find((f) => f.startsWith("webdav-"))!;
+      const manifestData = JSON.parse(fs.readFileSync(path.join(mirrorDir, manifestFile), "utf8"));
+      expect(manifestData.files["rules/codex/AGENTS.md"]).toBeUndefined();
+      expect(manifestData.files["skills/deploy/SKILL.md"]).toBeTruthy();
 
       const pulled = (await pullWebDavContexts(drive)) as Array<{ slug: string; content: string }>;
       expect(methodsSeen.has("PROPFIND")).toBe(true);
