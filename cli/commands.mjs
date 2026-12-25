@@ -11,10 +11,12 @@ import {
 } from "./adapters.mjs";
 import {
   VALID_DRIVERS,
+  collectChangedBlobKeys,
   detectAvailableDrives,
   formatDriveList,
   pullContextsFromDrive,
   pushToDrive,
+  runWithConcurrency,
   validateDriveName,
 } from "./drives.mjs";
 import {
@@ -441,20 +443,28 @@ export async function cmdContext(ctx, sub, rest, flags) {
   throw new Error("Usage: oav context <save|list|get|share|export> ...");
 }
 
-export async function fetchExportBundle(ctx, cfg, includeProjects = false) {
+export async function fetchExportBundle(ctx, cfg, includeProjects = false, opts = {}) {
   const qs = includeProjects ? "?includeProjects=1&manifestOnly=1" : "?manifestOnly=1";
   const bundle = await ctx.apiRequest(cfg, `/api/export/bundle${qs}`);
 
-  const keys = [];
-  for (const it of bundle.items || []) {
-    if (it.content === undefined && it.r2Key) keys.push(it.r2Key);
-  }
-  for (const c of bundle.contexts || []) {
-    if (c.content === undefined && c.r2Key) keys.push(c.r2Key);
-  }
-  for (const p of bundle.projects || []) {
-    for (const f of p.files || []) {
-      if (f.content === undefined && f.r2Key) keys.push(f.r2Key);
+  let keys = [];
+  if (Array.isArray(opts.drives) && opts.drives.length > 0) {
+    const union = new Set();
+    for (const drive of opts.drives) {
+      for (const k of collectChangedBlobKeys(drive, bundle, opts.homeDir)) union.add(k);
+    }
+    keys = Array.from(union);
+  } else {
+    for (const it of bundle.items || []) {
+      if (it.content === undefined && it.r2Key) keys.push(it.r2Key);
+    }
+    for (const c of bundle.contexts || []) {
+      if (c.content === undefined && c.r2Key) keys.push(c.r2Key);
+    }
+    for (const p of bundle.projects || []) {
+      for (const f of p.files || []) {
+        if (f.content === undefined && f.r2Key) keys.push(f.r2Key);
+      }
     }
   }
 
@@ -473,14 +483,20 @@ export async function fetchExportBundle(ctx, cfg, includeProjects = false) {
   for (const br of blobResponses) Object.assign(blobMap, br.blobs || {});
 
   for (const it of bundle.items || []) {
-    if (it.content === undefined && it.r2Key) it.content = blobMap[it.r2Key] ?? "";
+    if (it.content === undefined && it.r2Key && Object.prototype.hasOwnProperty.call(blobMap, it.r2Key)) {
+      it.content = blobMap[it.r2Key];
+    }
   }
   for (const c of bundle.contexts || []) {
-    if (c.content === undefined && c.r2Key) c.content = blobMap[c.r2Key] ?? "";
+    if (c.content === undefined && c.r2Key && Object.prototype.hasOwnProperty.call(blobMap, c.r2Key)) {
+      c.content = blobMap[c.r2Key];
+    }
   }
   for (const p of bundle.projects || []) {
     for (const f of p.files || []) {
-      if (f.content === undefined && f.r2Key) f.content = blobMap[f.r2Key] ?? "";
+      if (f.content === undefined && f.r2Key && Object.prototype.hasOwnProperty.call(blobMap, f.r2Key)) {
+        f.content = blobMap[f.r2Key];
+      }
     }
   }
   return bundle;
@@ -560,7 +576,9 @@ export async function cmdDrive(ctx, sub, rest, flags) {
     if (!targets.length) {
       throw new Error("Specify a configured drive name or pass --all (run 'oav drive list' to inspect).");
     }
-    const bundle = await fetchExportBundle(ctx, cfg, Boolean(flags["include-projects"]));
+    const bundle = await fetchExportBundle(ctx, cfg, Boolean(flags["include-projects"]), {
+      drives: targets,
+    });
     for (const drive of targets) {
       const res = await pushToDrive(drive, bundle);
       console.log(
@@ -579,10 +597,8 @@ export async function cmdDrive(ctx, sub, rest, flags) {
     if (!drive) {
       throw new Error("Specify a configured drive name (run 'oav drive list' to inspect).");
     }
-    const pulled = await pullContextsFromDrive(drive);
-    let synced = 0;
-    for (const item of pulled) {
-      if (!item.content) continue;
+    const pulled = (await pullContextsFromDrive(drive)).filter((item) => Boolean(item.content));
+    await runWithConcurrency(pulled, 6, async (item) => {
       await ctx.apiRequest(cfg, `/api/contexts/${encodeURIComponent(item.slug)}`, {
         method: "PUT",
         body: JSON.stringify({
@@ -594,9 +610,8 @@ export async function cmdDrive(ctx, sub, rest, flags) {
           content: item.content,
         }),
       });
-      synced += 1;
-    }
-    console.log(`Pulled ${synced} context(s) from drive '${drive.name}' into Cloudflare Vault.`);
+    });
+    console.log(`Pulled ${pulled.length} context(s) from drive '${drive.name}' into Cloudflare Vault.`);
     return;
   }
 

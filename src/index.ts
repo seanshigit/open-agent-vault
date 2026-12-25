@@ -344,6 +344,9 @@ export function createApp() {
     if (!Array.isArray(items) || items.length === 0) {
       return c.json({ error: "items array is required" }, 400);
     }
+    if (items.length > 20) {
+      return c.json({ error: "Batch size exceeds Free-tier safe limit of 20 items per request" }, 400);
+    }
 
     // Validate the entire batch before writing any item to R2/D1.
     for (const entry of items) {

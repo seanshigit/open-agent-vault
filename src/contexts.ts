@@ -2,11 +2,13 @@ import { sha256Hex } from "./auth";
 import {
   VaultInputError,
   VaultStorageError,
+  buildAuditStatement,
   clampLimit,
   isFtsAvailable,
   markFtsUnavailable,
   parseTags,
   sanitizeFtsQuery,
+  type AuditInput,
   type VaultEnv,
 } from "./db";
 import { assertNoSecrets } from "./redaction";
@@ -232,6 +234,7 @@ export async function upsertContext(
     expectedSha256?: string;
     force?: boolean;
     allowSecrets?: boolean;
+    audit?: AuditInput;
   },
 ): Promise<
   | { conflict: true; item: ContextMeta }
@@ -306,14 +309,13 @@ export async function upsertContext(
   const createdAt = existing?.created_at ?? now;
   const shareTokenHash = existing?.share_token_hash ?? "";
 
-  if (existing) {
-    await env.VAULT_DB.prepare(
-      `UPDATE contexts
-       SET title = ?, summary = ?, project = ?, source_agent = ?, tags = ?, sha256 = ?,
-           size_bytes = ?, r2_key = ?, preview = ?, version = ?, updated_at = ?
-       WHERE id = ?`,
-    )
-      .bind(
+  const writeStmt = existing
+    ? env.VAULT_DB.prepare(
+        `UPDATE contexts
+         SET title = ?, summary = ?, project = ?, source_agent = ?, tags = ?, sha256 = ?,
+             size_bytes = ?, r2_key = ?, preview = ?, version = ?, updated_at = ?
+         WHERE id = ?`,
+      ).bind(
         title,
         summary,
         project,
@@ -327,15 +329,12 @@ export async function upsertContext(
         now,
         id,
       )
-      .run();
-  } else {
-    await env.VAULT_DB.prepare(
-      `INSERT INTO contexts (
-        id, slug, title, summary, project, source_agent, tags, sha256, size_bytes,
-        r2_key, preview, version, share_token_hash, updated_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '', ?, ?)`,
-    )
-      .bind(
+    : env.VAULT_DB.prepare(
+        `INSERT INTO contexts (
+          id, slug, title, summary, project, source_agent, tags, sha256, size_bytes,
+          r2_key, preview, version, share_token_hash, updated_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '', ?, ?)`,
+      ).bind(
         id,
         slug,
         title,
@@ -349,8 +348,15 @@ export async function upsertContext(
         preview,
         now,
         createdAt,
-      )
-      .run();
+      );
+
+  if (input.audit) {
+    await env.VAULT_DB.batch([
+      writeStmt,
+      buildAuditStatement(env.VAULT_DB, input.audit, now),
+    ]);
+  } else {
+    await writeStmt.run();
   }
 
   return {

@@ -671,9 +671,16 @@ function buildVersionStatement(
     );
 }
 
+export interface AuditInput {
+  actor: string;
+  action: string;
+  resource: string;
+  detail?: string;
+}
+
 export function buildAuditStatement(
   db: D1Database,
-  input: { actor: string; action: string; resource: string; detail?: string },
+  input: AuditInput,
   now = new Date().toISOString(),
 ): D1PreparedStatement {
   return db
@@ -1004,6 +1011,7 @@ export async function createMemory(
     tags?: string[];
     sourceAgent?: string;
     importance?: number;
+    audit?: AuditInput;
   },
 ): Promise<MemoryRecord> {
   const id = crypto.randomUUID();
@@ -1013,12 +1021,23 @@ export async function createMemory(
   const sourceAgent = input.sourceAgent?.trim() || "manual";
   const importance = Math.min(Math.max(Math.round(input.importance ?? 3), 1), 5);
 
-  await env.VAULT_DB.prepare(
+  const insertStmt = env.VAULT_DB.prepare(
     `INSERT INTO memories (id, category, content, tags, source_agent, importance, updated_at, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(id, category, input.content.trim(), JSON.stringify(tags), sourceAgent, importance, now, now)
-    .run();
+  ).bind(id, category, input.content.trim(), JSON.stringify(tags), sourceAgent, importance, now, now);
+
+  if (input.audit) {
+    await env.VAULT_DB.batch([
+      insertStmt,
+      buildAuditStatement(
+        env.VAULT_DB,
+        { ...input.audit, resource: input.audit.resource || `memory/${id}` },
+        now,
+      ),
+    ]);
+  } else {
+    await insertStmt.run();
+  }
 
   return {
     id,
@@ -1080,6 +1099,7 @@ export async function upsertTask(
     project?: string;
     tags?: string[];
     sourceAgent?: string;
+    audit?: AuditInput;
   },
 ): Promise<TaskRecord> {
   const validatedId = validateTaskId(input.id);
@@ -1100,20 +1120,27 @@ export async function upsertTask(
   const id = existing?.id ?? validatedId ?? crypto.randomUUID();
   const createdAt = existing?.created_at ?? now;
 
-  if (existing) {
-    await env.VAULT_DB.prepare(
-      `UPDATE tasks SET title = ?, status = ?, notes = ?, project = ?, tags = ?, source_agent = ?, updated_at = ?
-       WHERE id = ?`,
-    )
-      .bind(title, status, notes, project, JSON.stringify(tags), sourceAgent, now, id)
-      .run();
+  const writeStmt = existing
+    ? env.VAULT_DB.prepare(
+        `UPDATE tasks SET title = ?, status = ?, notes = ?, project = ?, tags = ?, source_agent = ?, updated_at = ?
+         WHERE id = ?`,
+      ).bind(title, status, notes, project, JSON.stringify(tags), sourceAgent, now, id)
+    : env.VAULT_DB.prepare(
+        `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(id, title, status, notes, project, JSON.stringify(tags), sourceAgent, now, createdAt);
+
+  if (input.audit) {
+    await env.VAULT_DB.batch([
+      writeStmt,
+      buildAuditStatement(
+        env.VAULT_DB,
+        { ...input.audit, resource: input.audit.resource || `task/${id}` },
+        now,
+      ),
+    ]);
   } else {
-    await env.VAULT_DB.prepare(
-      `INSERT INTO tasks (id, title, status, notes, project, tags, source_agent, updated_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(id, title, status, notes, project, JSON.stringify(tags), sourceAgent, now, createdAt)
-      .run();
+    await writeStmt.run();
   }
 
   return {

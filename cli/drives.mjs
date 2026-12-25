@@ -36,7 +36,7 @@ async function fetchWithRetry(url, options = {}, { maxRetries = 2, baseDelayMs =
   throw lastErr;
 }
 
-async function runWithConcurrency(items, limit, worker) {
+export async function runWithConcurrency(items, limit, worker) {
   const results = new Array(items.length);
   let nextIdx = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -215,6 +215,23 @@ function renderIndexMarkdown(bundle) {
   return lines.join("\n") + "\n";
 }
 
+function getEntrySourceSignature(entryKind, entry) {
+  if (!entry?.sha256) return "";
+  if (entryKind === "context") {
+    return sha256Hex(
+      JSON.stringify([
+        entry.title || entry.slug,
+        entry.summary || "",
+        entry.project || "",
+        entry.sourceAgent || "",
+        Array.isArray(entry.tags) ? entry.tags : [],
+        entry.sha256,
+      ]),
+    );
+  }
+  return String(entry.sha256);
+}
+
 export function renderBundleToFiles(bundle) {
   const files = [
     { relPath: "_INDEX.md", content: renderIndexMarkdown(bundle) },
@@ -224,14 +241,23 @@ export function renderBundleToFiles(bundle) {
 
   for (const it of bundle.items || []) {
     const dir = it.kind === "skill" ? "skills" : it.kind === "rule" ? "rules" : "knowledge";
-    files.push({ relPath: `${dir}/${it.slug}`, content: it.content || "" });
+    const sourceSig = getEntrySourceSignature("item", it);
+    const content = it.content === undefined && it.r2Key ? undefined : (it.content || "");
+    files.push({ relPath: `${dir}/${it.slug}`, content, sourceSig });
   }
   for (const ctx of bundle.contexts || []) {
-    files.push({ relPath: `contexts/${ctx.slug}.md`, content: formatContextMd(ctx) });
+    const sourceSig = getEntrySourceSignature("context", ctx);
+    const content =
+      ctx.content === undefined && ctx.markdown === undefined && ctx.r2Key
+        ? undefined
+        : formatContextMd(ctx);
+    files.push({ relPath: `contexts/${ctx.slug}.md`, content, sourceSig });
   }
   for (const proj of bundle.projects || []) {
     for (const f of proj.files || []) {
-      files.push({ relPath: `projects/${proj.slug}/${f.relPath}`, content: f.content || "" });
+      const sourceSig = getEntrySourceSignature("projectFile", f);
+      const content = f.content === undefined && f.r2Key ? undefined : (f.content || "");
+      files.push({ relPath: `projects/${proj.slug}/${f.relPath}`, content, sourceSig });
     }
   }
   return files;
@@ -284,6 +310,10 @@ export function writeBundleToLocalDir(rootDir, bundle) {
     const dest = resolveContainedPath(absRoot, f.relPath);
     if (!dest) {
       blocked += 1;
+      continue;
+    }
+    if (f.content === undefined) {
+      skipped += 1;
       continue;
     }
     if (fs.existsSync(dest)) {
@@ -348,21 +378,99 @@ function getWebDavManifestPath(driveUrl, homeDir) {
 }
 
 function loadWebDavManifest(manifestPath) {
-  if (!fs.existsSync(manifestPath)) return { files: {}, dirs: [] };
+  if (!fs.existsSync(manifestPath)) return { files: {}, sourceHashes: {}, dirs: [] };
   try {
     const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     return {
       files: parsed && typeof parsed.files === "object" && parsed.files ? parsed.files : {},
+      sourceHashes:
+        parsed && typeof parsed.sourceHashes === "object" && parsed.sourceHashes
+          ? parsed.sourceHashes
+          : {},
       dirs: Array.isArray(parsed?.dirs) ? parsed.dirs : [],
     };
   } catch {
-    return { files: {}, dirs: [] };
+    return { files: {}, sourceHashes: {}, dirs: [] };
   }
 }
 
 function saveWebDavManifest(manifestPath, manifest) {
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+}
+
+function isLocalEntryUnchanged(absRoot, entryKind, relPath, entry) {
+  if (!entry?.sha256) return false;
+  const dest = resolveContainedPath(absRoot, relPath);
+  if (!dest || !fs.existsSync(dest)) return false;
+  let diskText;
+  try {
+    diskText = fs.readFileSync(dest, "utf8");
+  } catch {
+    return false;
+  }
+  if (entryKind !== "context") {
+    return sha256Hex(diskText) === entry.sha256;
+  }
+
+  const parsed = parseContextMarkdown(entry.slug, diskText);
+  if (
+    (parsed.title || entry.slug) !== (entry.title || entry.slug) ||
+    (parsed.summary || "") !== (entry.summary || "") ||
+    (parsed.project || "") !== (entry.project || "") ||
+    (parsed.sourceAgent || "") !== (entry.sourceAgent || "") ||
+    JSON.stringify(parsed.tags || []) !== JSON.stringify(Array.isArray(entry.tags) ? entry.tags : [])
+  ) {
+    return false;
+  }
+
+  const ctxMarker = /\r?\n## Context\r?\n\r?\n([\s\S]*)$/.exec(diskText);
+  if (ctxMarker) {
+    const rawBody = ctxMarker[1].endsWith("\n") ? ctxMarker[1].slice(0, -1) : ctxMarker[1];
+    if (sha256Hex(rawBody) === entry.sha256) return true;
+  }
+  return sha256Hex(parsed.content) === entry.sha256;
+}
+
+/**
+ * Returns the subset of R2 blob keys in `manifestBundle` that are missing or changed
+ * relative to `drive` so callers avoid downloading unchanged blobs from R2.
+ */
+export function collectChangedBlobKeys(drive, manifestBundle, homeDir = os.homedir()) {
+  const needed = new Set();
+  const isWebDav = drive?.driver === "webdav";
+  const prevSourceHashes = isWebDav
+    ? loadWebDavManifest(getWebDavManifestPath(drive.url, homeDir)).sourceHashes
+    : null;
+  const absRoot = !isWebDav
+    ? drive?.driver === "local"
+      ? expandHome(drive.path, homeDir)
+      : getMirrorDir(drive.name, homeDir)
+    : null;
+
+  function check(entryKind, relPath, entry) {
+    if (entry.content !== undefined || !entry.r2Key) return;
+    if (isWebDav) {
+      const sig = getEntrySourceSignature(entryKind, entry);
+      if (!sig || prevSourceHashes[relPath] !== sig) needed.add(entry.r2Key);
+    } else if (!isLocalEntryUnchanged(absRoot, entryKind, relPath, entry)) {
+      needed.add(entry.r2Key);
+    }
+  }
+
+  for (const it of manifestBundle?.items || []) {
+    const dir = it.kind === "skill" ? "skills" : it.kind === "rule" ? "rules" : "knowledge";
+    check("item", `${dir}/${it.slug}`, it);
+  }
+  for (const ctx of manifestBundle?.contexts || []) {
+    check("context", `contexts/${ctx.slug}.md`, ctx);
+  }
+  for (const proj of manifestBundle?.projects || []) {
+    for (const f of proj.files || []) {
+      check("projectFile", `projects/${proj.slug}/${f.relPath}`, f);
+    }
+  }
+  return Array.from(needed);
 }
 
 export async function pushWebDav(drive, bundle, homeDir = os.homedir()) {
@@ -373,11 +481,24 @@ export async function pushWebDav(drive, bundle, homeDir = os.homedir()) {
   const prevManifest = loadWebDavManifest(manifestPath);
   const createdDirs = new Set(prevManifest.dirs);
   const nextFiles = {};
+  const nextSourceHashes = {};
 
   const toUpload = [];
   let skipped = 0;
   for (const f of files) {
+    if (f.content === undefined) {
+      if (prevManifest.files[f.relPath]) nextFiles[f.relPath] = prevManifest.files[f.relPath];
+      if (f.sourceSig) {
+        nextSourceHashes[f.relPath] = f.sourceSig;
+      } else if (prevManifest.sourceHashes[f.relPath]) {
+        nextSourceHashes[f.relPath] = prevManifest.sourceHashes[f.relPath];
+      }
+      skipped += 1;
+      continue;
+    }
+
     const hash = sha256Hex(f.content);
+    if (f.sourceSig) nextSourceHashes[f.relPath] = f.sourceSig;
     if (prevManifest.files[f.relPath] === hash) {
       nextFiles[f.relPath] = hash;
       skipped += 1;
@@ -424,11 +545,17 @@ export async function pushWebDav(drive, bundle, homeDir = os.homedir()) {
     nextFiles[f.relPath] = f.hash;
   });
 
-  const pruned = Object.keys(prevManifest.files).length !== Object.keys(nextFiles).length;
-  if (toUpload.length > 0 || pruned) {
+  const pruned =
+    Object.keys(prevManifest.files).length !== Object.keys(nextFiles).length ||
+    Object.keys(prevManifest.sourceHashes).length !== Object.keys(nextSourceHashes).length;
+  const sourceHashesUpdated = Object.keys(nextSourceHashes).some(
+    (k) => prevManifest.sourceHashes[k] !== nextSourceHashes[k],
+  );
+  if (toUpload.length > 0 || pruned || sourceHashesUpdated) {
     saveWebDavManifest(manifestPath, {
       url: drive.url,
       files: nextFiles,
+      sourceHashes: nextSourceHashes,
       dirs: Array.from(createdDirs),
     });
   }

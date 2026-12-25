@@ -456,5 +456,49 @@ describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallb
       env,
     );
     expect(tooMany.status).toBe(400);
+
+    // Scope-filtered MCP tools/list: admin=13, read=9, project:alpha=2, webhook=0
+    const listTools = async (tok: string) => {
+      const r = await app.request(
+        "/mcp",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        },
+        env,
+      );
+      return ((await r.json()) as { result: { tools: Array<{ name: string }> } }).result.tools;
+    };
+    expect(await listTools("master-secret-key")).toHaveLength(13);
+    expect(await listTools(readTok)).toHaveLength(9);
+    expect((await listTools(alphaTok)).map((t) => t.name).sort()).toEqual(["project_get_file", "project_search"]);
+    expect(await listTools(whTok)).toHaveLength(0);
+
+    // Batched MCP audits on memory_save, task_log, and context_save
+    expect((await mcpCall(writeTok, "memory_save", { content: "Batched MCP memory", category: "habit" })).result.isError).toBe(false);
+    expect((await mcpCall(writeTok, "task_log", { title: "Batched MCP task", status: "done" })).result.isError).toBe(false);
+    expect((await mcpCall(writeTok, "context_save", { slug: "mcp-batched-ctx", content: "Batched MCP context" })).result.isError).toBe(false);
+
+    const auditAfter = (await (await app.request("/api/audit?limit=30", { headers: adminAuth }, env)).json()) as {
+      logs: Array<{ actor: string; action: string }>;
+    };
+    expect(auditAfter.logs.some((l) => l.actor === "token:rw" && l.action === "mcp.memory_save")).toBe(true);
+    expect(auditAfter.logs.some((l) => l.actor === "token:rw" && l.action === "mcp.task_log")).toBe(true);
+    expect(auditAfter.logs.some((l) => l.actor === "token:rw" && l.action === "mcp.context_save")).toBe(true);
+
+    // /api/sync/push rejects >20 items (Free-tier 50-subrequest safety cap)
+    const tooManyPush = await app.request(
+      "/api/sync/push",
+      {
+        method: "POST",
+        headers: adminAuth,
+        body: JSON.stringify({
+          items: Array.from({ length: 21 }, (_, i) => ({ kind: "rule", slug: `r${i}.md`, content: "ok" })),
+        }),
+      },
+      env,
+    );
+    expect(tooManyPush.status).toBe(400);
   });
 });

@@ -1,10 +1,13 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+// @ts-expect-error -- CLI module is plain ESM JS
+import { fetchExportBundle } from "../cli/commands.mjs";
 // @ts-expect-error -- CLI drive module is plain ESM JS
-import { buildCliDriveCommand, detectAvailableDrives, formatDriveList, parseContextMarkdown, pullWebDavContexts, pushWebDav, readContextsFromLocalDir, resolveContainedPath, validateDriveName, writeBundleToLocalDir } from "../cli/drives.mjs";
+import { buildCliDriveCommand, collectChangedBlobKeys, detectAvailableDrives, formatDriveList, parseContextMarkdown, pullWebDavContexts, pushToDrive, pushWebDav, readContextsFromLocalDir, resolveContainedPath, validateDriveName, writeBundleToLocalDir } from "../cli/drives.mjs";
 
 const SAMPLE_BUNDLE = {
   exportedAt: "2026-12-25T05:00:00.000Z",
@@ -289,6 +292,203 @@ describe("Multi-Cloud Drive Bridges (cli/drives.mjs)", () => {
       expect(Array.isArray(detectAvailableDrives(emptyHome))).toBe(true);
     } finally {
       fs.rmSync(emptyHome, { recursive: true, force: true });
+    }
+  });
+
+  it("performs manifest-first selective R2 hydration (0/60 -> 0 blobs, 2/60 -> 2 blobs, metadata edits & manifest pruning)", async () => {
+    const sha = (t: string) => crypto.createHash("sha256").update(t, "utf8").digest("hex");
+    const r2 = new Map<string, string>();
+    const makeManifest = (overrides?: {
+      item0Content?: string;
+      ctx0Content?: string;
+      ctx0Title?: string;
+      dropLastItem?: boolean;
+    }) => {
+      const items = [];
+      const itemCount = overrides?.dropLastItem ? 19 : 20;
+      for (let i = 0; i < itemCount; i += 1) {
+        const slug = `s-${String(i).padStart(2, "0")}/SKILL.md`;
+        const content = i === 0 && overrides?.item0Content ? overrides.item0Content : `# Skill ${i}\nbody-${i}\n`;
+        const r2Key = `skill/${slug}`;
+        r2.set(r2Key, content);
+        items.push({ kind: "skill", slug, version: 1, sha256: sha(content), r2Key });
+      }
+      const contexts = [];
+      for (let i = 0; i < 10; i += 1) {
+        const slug = `ctx-${String(i).padStart(2, "0")}`;
+        const content = i === 0 && overrides?.ctx0Content ? overrides.ctx0Content : `Context body ${i}\n`;
+        const r2Key = `contexts/${slug}.md`;
+        r2.set(r2Key, content);
+        contexts.push({
+          slug,
+          title: i === 0 && overrides?.ctx0Title ? overrides.ctx0Title : `Context ${i}`,
+          summary: `Summary ${i}`,
+          project: "proj-a",
+          sourceAgent: "cli",
+          tags: ["t1"],
+          version: 1,
+          updatedAt: "2026-12-25T12:00:00.000Z",
+          sha256: sha(content),
+          r2Key,
+        });
+      }
+      const projectFiles = [];
+      for (let i = 0; i < 30; i += 1) {
+        const relPath = `src/f-${String(i).padStart(2, "0")}.ts`;
+        const content = `export const v${i} = ${i};\n`;
+        const r2Key = `projects/proj-a/${relPath}`;
+        r2.set(r2Key, content);
+        projectFiles.push({ relPath, sha256: sha(content), r2Key });
+      }
+      return {
+        vaultName: "Open Agent Vault",
+        items,
+        contexts,
+        memories: [],
+        tasks: [],
+        projects: [{ slug: "proj-a", files: projectFiles }],
+      };
+    };
+
+    let activeManifest = makeManifest();
+    let blobCalls: string[][] = [];
+    const ctx = {
+      chunkArray: <T>(arr: T[], size: number) => {
+        const out: T[][] = [];
+        for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+        return out;
+      },
+      apiRequest: async (_cfg: unknown, ep: string, opts?: { body?: string }) => {
+        if (ep.startsWith("/api/export/bundle")) {
+          return structuredClone(activeManifest);
+        }
+        if (ep === "/api/export/blobs") {
+          const { keys } = JSON.parse(opts?.body || "{}") as { keys: string[] };
+          blobCalls.push(keys);
+          const blobs: Record<string, string> = {};
+          for (const k of keys) blobs[k] = r2.get(k) ?? "";
+          return { blobs };
+        }
+        throw new Error(`Unexpected endpoint: ${ep}`);
+      },
+    };
+
+    // Mock WebDAV server
+    const davStore = new Map<string, string>();
+    const server = http.createServer(async (req, res) => {
+      const urlPath = decodeURIComponent((req.url || "/").split("?")[0]!).replace(/\/+$/, "");
+      if (req.method === "MKCOL") {
+        res.writeHead(201);
+        res.end();
+        return;
+      }
+      if (req.method === "PUT") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        davStore.set(urlPath, Buffer.concat(chunks).toString("utf8"));
+        res.writeHead(201);
+        res.end();
+        return;
+      }
+      res.writeHead(405);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as { port: number }).port;
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "oav-selective-"));
+    const localPath = path.join(tmpRoot, "local-drive");
+    const localDrive = { name: "local-d", driver: "local", path: localPath };
+    const webdavDrive = { name: "wd", driver: "webdav", url: `http://127.0.0.1:${port}/dav` };
+
+    try {
+      for (const drive of [localDrive, webdavDrive]) {
+        activeManifest = makeManifest();
+        // 1. Initial sync hydrates all 60 blobs (3 chunks: 25 + 25 + 10)
+        blobCalls = [];
+        const b1 = await fetchExportBundle(ctx, { url: "http://mock", token: "t" }, true, {
+          drives: [drive],
+          homeDir: tmpRoot,
+        });
+        expect(blobCalls).toHaveLength(3);
+        const r1 = await pushToDrive(drive, b1, tmpRoot);
+        expect(r1.written).toBe(63);
+
+        // 2. 0/60 changed -> 0 /api/export/blobs calls and 0 writes
+        blobCalls = [];
+        const b2 = await fetchExportBundle(ctx, { url: "http://mock", token: "t" }, true, {
+          drives: [drive],
+          homeDir: tmpRoot,
+        });
+        expect(blobCalls).toHaveLength(0);
+        const r2res = await pushToDrive(drive, b2, tmpRoot);
+        expect(r2res.written).toBe(0);
+        expect(r2res.skipped).toBe(63);
+
+        // 3. 2/60 changed -> 1 /api/export/blobs call with ONLY 2 keys, written === 2, skipped === 61
+        activeManifest = makeManifest({
+          item0Content: "# Skill 0\nUPDATED!\n",
+          ctx0Content: "Context body 0 UPDATED!\n",
+        });
+        blobCalls = [];
+        const b3 = await fetchExportBundle(ctx, { url: "http://mock", token: "t" }, true, {
+          drives: [drive],
+          homeDir: tmpRoot,
+        });
+        expect(blobCalls).toHaveLength(1);
+        expect(blobCalls[0]).toHaveLength(2);
+        const r3 = await pushToDrive(drive, b3, tmpRoot);
+        expect(r3.written).toBe(2);
+        expect(r3.skipped).toBe(61);
+
+        // 4. Metadata-only edit on context (title changed, content sha256 unchanged) -> triggers hydration & rewrite
+        activeManifest = makeManifest({
+          item0Content: "# Skill 0\nUPDATED!\n",
+          ctx0Content: "Context body 0 UPDATED!\n",
+          ctx0Title: "Renamed Context 0",
+        });
+        blobCalls = [];
+        expect(collectChangedBlobKeys(drive, structuredClone(activeManifest), tmpRoot)).toEqual([
+          "contexts/ctx-00.md",
+        ]);
+        const b4 = await fetchExportBundle(ctx, { url: "http://mock", token: "t" }, true, {
+          drives: [drive],
+          homeDir: tmpRoot,
+        });
+        expect(blobCalls).toHaveLength(1);
+        expect(blobCalls[0]).toEqual(["contexts/ctx-00.md"]);
+        const r4 = await pushToDrive(drive, b4, tmpRoot);
+        expect(r4.written).toBe(2); // contexts/ctx-00.md + _INDEX.md
+      }
+
+      // 5. Deleted item is pruned from WebDAV manifest (both files & sourceHashes) even with 0 blob calls
+      activeManifest = makeManifest({
+        item0Content: "# Skill 0\nUPDATED!\n",
+        ctx0Content: "Context body 0 UPDATED!\n",
+        ctx0Title: "Renamed Context 0",
+        dropLastItem: true,
+      });
+      blobCalls = [];
+      const b5 = await fetchExportBundle(ctx, { url: "http://mock", token: "t" }, true, {
+        drives: [webdavDrive],
+        homeDir: tmpRoot,
+      });
+      expect(blobCalls).toHaveLength(0);
+      await pushToDrive(webdavDrive, b5, tmpRoot);
+
+      const mirrorDir = path.join(tmpRoot, ".open-agent-vault-mirrors");
+      const manifestFile = fs.readdirSync(mirrorDir).find((f) => f.startsWith("webdav-"))!;
+      const manifestData = JSON.parse(fs.readFileSync(path.join(mirrorDir, manifestFile), "utf8"));
+      expect(manifestData.files["skills/s-19/SKILL.md"]).toBeUndefined();
+      expect(manifestData.sourceHashes["skills/s-19/SKILL.md"]).toBeUndefined();
+      expect(manifestData.files["skills/s-00/SKILL.md"]).toBeTruthy();
+      expect(manifestData.sourceHashes["skills/s-00/SKILL.md"]).toBeTruthy();
+
+      // Local drive folder stays spotless (no hidden dotfiles written inside localPath)
+      expect(fs.readdirSync(localPath).some((name) => name.startsWith("."))).toBe(false);
+    } finally {
+      server.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });
