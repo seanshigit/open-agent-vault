@@ -460,7 +460,7 @@ async function cmdPush(flags) {
         `  - ${c.kind}/${c.slug} (remote v${c.currentVersion}, sha ${c.currentSha256.slice(0, 12)}). Run 'oav pull' or 'oav push --force'.`,
       );
     }
-    process.exit(1);
+    throw new Error(`409 Conflicts detected on ${allConflicts.length} file(s)`);
   }
 }
 

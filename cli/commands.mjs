@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   SUPPORTED_TARGETS,
   compileAllTargets,
@@ -26,7 +27,9 @@ import {
   uninstallDaemon,
 } from "./watch.mjs";
 import {
+  appendTelemetryEvent,
   buildInsightsData,
+  classifyError,
   formatInsightsMarkdown,
   readTelemetryEvents,
 } from "./telemetry.mjs";
@@ -637,9 +640,25 @@ export async function cmdWatch(ctx, flags) {
     watchPaths,
     async (changedFiles) => {
       console.log(`[watch] Detected ${changedFiles.length} change(s); syncing...`);
+      const t0 = performance.now();
       try {
         await ctx.cmdPush(flags);
+        appendTelemetryEvent({
+          cmd: "watch",
+          sub: "sync",
+          durationMs: performance.now() - t0,
+          ok: true,
+          proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+        });
       } catch (err) {
+        appendTelemetryEvent({
+          cmd: "watch",
+          sub: "sync",
+          durationMs: performance.now() - t0,
+          ok: false,
+          errorCategory: classifyError(err),
+          proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+        });
         console.error(`[watch] Sync error (will not overwrite conflicts): ${err.message}`);
       }
     },

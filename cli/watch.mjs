@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { detectSystemProxyUrl } from "./telemetry.mjs";
 
 export const LAUNCH_AGENT_LABEL = "com.open-agent-vault.watch";
 
@@ -187,8 +188,22 @@ export function generateLaunchAgentPlist(opts = {}) {
   const logDir = path.join(homeDir, ".open-agent-vault-logs");
   const logPath = opts.logPath || path.join(logDir, "watch.log");
   const errLogPath = opts.errLogPath || path.join(logDir, "watch.err.log");
+  const proxyUrl = opts.proxyUrl !== undefined ? opts.proxyUrl : detectSystemProxyUrl();
 
   const args = [nodeBin, cliPath, "watch", "--debounce", String(debounceMs)];
+  const envVars = {
+    HOME: homeDir,
+    PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+  };
+  if (proxyUrl) {
+    envVars.NODE_USE_ENV_PROXY = "1";
+    envVars.HTTP_PROXY = proxyUrl;
+    envVars.HTTPS_PROXY = proxyUrl;
+    envVars.NO_PROXY = "localhost,127.0.0.1,::1";
+  }
+  const envXml = Object.entries(envVars)
+    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
+    .join("\n");
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -200,6 +215,10 @@ export function generateLaunchAgentPlist(opts = {}) {
   <array>
 ${args.map((a) => `    <string>${escapeXml(a)}</string>`).join("\n")}
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+${envXml}
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
