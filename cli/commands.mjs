@@ -25,6 +25,11 @@ import {
   startVaultWatcher,
   uninstallDaemon,
 } from "./watch.mjs";
+import {
+  buildInsightsData,
+  formatInsightsMarkdown,
+  readTelemetryEvents,
+} from "./telemetry.mjs";
 
 export const HELP_TEXT = `Open Agent Vault CLI (oav)
 
@@ -59,7 +64,8 @@ Commands:
   oav drive add <name> --driver <type> [...]       Register a cloud drive bridge
   oav drive list / remove <name>                   Manage configured cloud drives
   oav drive push [name] [--all] [--include-projects] Sync portable AI bundle to cloud drive(s)
-  oav drive pull [name]                            Pull contexts from cloud drive into Vault`;
+  oav drive pull [name]                            Pull contexts from cloud drive into Vault
+  oav insights [--days 7] [--json] [--save-report] Analyze real CLI + cloud usage & friction`;
 
 export async function cmdStatus(ctx) {
   const cfg = ctx.loadConfig();
@@ -814,4 +820,70 @@ export async function cmdToken(ctx, sub, rest, flags) {
     return;
   }
   throw new Error("Usage: oav token <create|list|revoke> ...");
+}
+
+export async function cmdInsights(ctx, flags) {
+  const days = flags.days ? Math.max(1, Math.min(365, Number(flags.days) || 7)) : 7;
+  const events = readTelemetryEvents({ days });
+  let cfg = null;
+  try {
+    cfg = ctx.loadConfig();
+  } catch {
+    cfg = null;
+  }
+
+  let remoteStatus = null;
+  let remoteError = "";
+  let auditLogs = [];
+  let localDrift = null;
+  if (cfg) {
+    try {
+      const [statusRes, auditRes, itemsRes] = await Promise.all([
+        ctx.apiRequest(cfg, "/api/summary"),
+        ctx.apiRequest(cfg, "/api/audit?limit=100"),
+        ctx.apiRequest(cfg, "/api/items?limit=500&compact=1"),
+      ]);
+      remoteStatus = statusRes;
+      auditLogs = auditRes?.logs || [];
+      const local = ctx.discoverLocalAssets(cfg);
+      const remoteMap = new Map((itemsRes?.items || []).map((r) => [`${r.kind}:${r.slug}`, r.sha256]));
+      let synced = 0;
+      let dirty = 0;
+      let localOnly = 0;
+      for (const a of local) {
+        const remoteSha = remoteMap.get(`${a.kind}:${a.slug}`);
+        if (!remoteSha) localOnly += 1;
+        else if (remoteSha !== a.sha256) dirty += 1;
+        else synced += 1;
+      }
+      localDrift = { total: local.length, synced, dirty, localOnly };
+    } catch (err) {
+      remoteStatus = null;
+      remoteError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const report = buildInsightsData({
+    events,
+    remoteStatus,
+    remoteError,
+    auditLogs,
+    localDrift,
+    drivesCount: Array.isArray(cfg?.drives) ? cfg.drives.length : 0,
+    daemonInstalled: getDaemonStatus().installed,
+    days,
+  });
+
+  const md = formatInsightsMarkdown(report);
+  if (typeof flags["save-report"] === "string" && flags["save-report"].trim()) {
+    const outPath = path.resolve(flags["save-report"].trim());
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, md, "utf8");
+  }
+
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(md);
+  }
 }

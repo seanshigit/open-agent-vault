@@ -266,6 +266,7 @@ node ./cli/index.mjs drive pull icloud
 - **多工具规则编译 & 会话捕获**：`oav rules compile|sync [masterPath]` 支持在单一 `master/AGENTS.md` 中用 `<!-- target: codex|antigravity|claude|cursor -->...<!-- /target -->` 编译分发（Cursor 自动生成 `.mdc` YAML frontmatter）；`oav capture [--file <path>] [--slug <slug>]` 只读解析本地会话记录并自动脱敏密钥后写入 `contexts`。
 - **客户端 E2EE · 版本历史回滚 · 审计日志**：`oav push --e2ee` / `oav pull --e2ee` 使用 AES-256-GCM + PBKDF2-SHA256（`oav-e2ee-v1:` 封装，与 Web 控制台内置 Web Crypto `Decrypt E2EE` 完全互通）；每次资产写入自动快照到 `vault_versions` + R2，支持 `oav history <kind> <slug>` 与 `oav revert <kind> <slug> <version>` 一键回滚；`oav audit` / `GET /api/audit` 记录所有写操作与 Webhook 行为。
 - **细粒度 Scoped API Tokens & 移动端/IM Webhook**：`oav token create --name <name> --scopes read,write,project:<slug>,webhook,admin`（数据库仅存 SHA-256 哈希，REST 与 `/mcp` 工具双端强制鉴权并记录审计日志，越权返回 `403` / MCP `isError`）；`POST /api/ingress/webhook` 原生支持 **iOS 快捷指令**、**Telegram Bot** 与 **飞书/Lark**（含 `url_verification` 挑战校验与 `422` 密钥拦截）；`GET /api/export/bundle?manifestOnly=1` + `POST /api/export/blobs` 分片导出配合增量网盘同步与 CLI 超时重试，完全适配 Cloudflare Free 50 子请求限制；`package.json` 已就绪支持 `npx open-agent-vault`。
+- **真实使用遥测 & 场景驱动迭代（`oav insights` + macOS 系统代理自动兼容）**：CLI 默认将脱敏操作耗时与错误分类写入本地 `~/.open-agent-vault-telemetry.jsonl`（零正文/零密钥，可通过 `OAV_TELEMETRY=0` 关闭），运行 `oav insights [--days 7] [--save-report <file>]` 聚合本地 CLI 延迟/失败率与云端审计/漂移数据并输出摩擦点报告；同时在 macOS 上自动识别系统代理（`scutil --proxy`）并绕过 `localhost`/`127.0.0.1`，解决代理环境下 `*.workers.dev` 超时问题。
 
 > **项目云盘与直接调用说明**：`oav project push` 会自动过滤 `.git`、`node_modules`、`dist`、`build`、`.wrangler`、`.env*`、lockfile、二进制文件（含空字节）与超过 256 KB 的大文件，并对剩余源码执行 `scanForSecrets()` 密钥拦截；服务端将正文存入 R2（`projects/<slug>/<relPath>`），同时在 D1 建立函数/类/标题符号索引。需要复用时，可通过 CLI（`oav project search` / `get` / `pull`）、Web 控制台的 **Projects** 标签页，或直接让 AI Agent 通过 MCP 工具检索并读取完整源码。`oav project pull` 强制校验规范路径与符号链接（含悬空软链），杜绝越权写盘。
 
@@ -321,7 +322,8 @@ open-agent-vault/
 │   ├── drives.mjs              # 多网盘桥接引擎（local / WebDAV / rclone / aliyunpan / BaiduPCS-Go）
 │   ├── e2ee.mjs                # 客户端 AES-256-GCM + PBKDF2-SHA256 零知识加密模块
 │   ├── adapters.mjs            # 多 Agent 规则编译器（含 Cursor .mdc）与会话捕获脱敏器
-│   └── watch.mjs               # 防抖文件监听与 macOS LaunchAgent 守护进程生成器
+│   ├── watch.mjs               # 防抖文件监听与 macOS LaunchAgent 守护进程生成器
+│   └── telemetry.mjs           # 本地隐私安全使用遥测、oav insights 摩擦诊断与 macOS 代理自动兼容
 ├── migrations/
 │   ├── 0001_init.sql           # D1 基础表结构（vault_items / memories / tasks / sync_events）
 │   ├── 0002_projects.sql       # D1 项目云盘与代码索引表（projects / project_files）

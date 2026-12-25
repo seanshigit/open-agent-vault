@@ -15,6 +15,8 @@ import { apiRequest } from "../cli/index.mjs";
 import { SUPPORTED_TARGETS, compileAllTargets, compileRulesForTarget, parseSessionTranscript, redactSecrets, syncCompiledRules } from "../cli/adapters.mjs";
 // @ts-expect-error -- CLI modules are plain ESM JS
 import { LAUNCH_AGENT_LABEL, createDebouncedSync, generateLaunchAgentPlist, getDaemonStatus, installDaemon, startVaultWatcher, uninstallDaemon } from "../cli/watch.mjs";
+// @ts-expect-error -- CLI modules are plain ESM JS
+import { appendTelemetryEvent, buildInsightsData, classifyError, formatInsightsMarkdown, getTelemetryPath, parseScutilProxy, readTelemetryEvents } from "../cli/telemetry.mjs";
 
 describe("Client E2EE (cli/e2ee.mjs)", () => {
   it("encrypts and decrypts UTF-8/4KB payloads with AES-256-GCM + PBKDF2 and interoperates with Web Crypto API", async () => {
@@ -318,6 +320,85 @@ describe("CLI Hardening: Chunked Export & HTTP Retry/Timeout", () => {
       expect(attempts.s400).toBe(1);
     } finally {
       server.close();
+    }
+  });
+});
+
+describe("Real-Usage Telemetry, Insights & macOS Proxy Auto-Detection (cli/telemetry.mjs)", () => {
+  it("parses macOS scutil proxy output and classifies CLI errors without leaking secrets", () => {
+    const scutilOut = [
+      "<dictionary> {",
+      "  HTTPEnable : 1",
+      "  HTTPPort : 17890",
+      "  HTTPProxy : 127.0.0.1",
+      "  HTTPSEnable : 1",
+      "  HTTPSPort : 17890",
+      "  HTTPSProxy : 127.0.0.1",
+      "}",
+    ].join("\n");
+    expect(parseScutilProxy(scutilOut)).toBe("http://127.0.0.1:17890");
+    expect(parseScutilProxy("HTTPSEnable : 0\nHTTPEnable : 0\n")).toBeNull();
+
+    expect(classifyError(new Error("The operation was aborted due to timeout"))).toBe("timeout");
+    expect(classifyError(new Error("409 Remote changed since last sync"))).toBe("http_409_conflict");
+    expect(classifyError(new Error("422 Upload blocked: secret patterns detected"))).toBe("http_422_secret");
+    expect(classifyError(new Error("503 Service Unavailable"))).toBe("http_5xx");
+    expect(classifyError(new Error("fetch failed: ECONNREFUSED"))).toBe("network");
+  });
+
+  it("records privacy-safe JSONL telemetry, respects OAV_TELEMETRY=0, rotates cleanly, and generates friction insights", () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "oav-telemetry-"));
+    try {
+      // Opt-out check
+      expect(appendTelemetryEvent({ cmd: "push", durationMs: 100, ok: true }, { homeDir: tmpHome, env: { OAV_TELEMETRY: "0" } })).toBe(false);
+      expect(fs.existsSync(getTelemetryPath(tmpHome))).toBe(false);
+
+      // Write 12 events with low rotation thresholds to test trimming
+      for (let i = 0; i < 12; i += 1) {
+        appendTelemetryEvent(
+          {
+            cmd: i % 2 === 0 ? "push" : "drive",
+            sub: i % 2 === 0 ? undefined : "push",
+            durationMs: i === 11 ? 2450 : 180 + i * 10,
+            ok: i < 10,
+            errorCategory: i === 10 ? "http_422_secret" : i === 11 ? "timeout" : undefined,
+            httpRetries: i === 11 ? 2 : 0,
+          },
+          { homeDir: tmpHome, env: {}, maxLines: 8, trimThreshold: 10 },
+        );
+      }
+
+      const events = readTelemetryEvents({ homeDir: tmpHome, days: 7 });
+      expect(events.length).toBeLessThanOrEqual(10);
+      expect(events.length).toBeGreaterThanOrEqual(8);
+
+      // Verify zero secret/content fields in raw log
+      const rawLog = fs.readFileSync(getTelemetryPath(tmpHome), "utf8");
+      expect(rawLog).not.toContain("token");
+      expect(rawLog).not.toContain("content");
+
+      const report = buildInsightsData({
+        events,
+        remoteStatus: { counts: { items: 60, projects: 0, contexts: 0, memories: 1, tasks: 0 }, recentSyncs: [] },
+        auditLogs: [{ actor: "master", action: "item.put" }],
+        localDrift: { total: 60, synced: 58, dirty: 2, localOnly: 0 },
+        drivesCount: 2,
+        daemonInstalled: false,
+        days: 7,
+      });
+
+      const codes = report.frictions.map((f: { code: string }) => f.code);
+      expect(codes).toContain("NETWORK_OR_PROXY_FRICTION");
+      expect(codes).toContain("SECRET_GUARD_FRICTION");
+      expect(codes).toContain("SLOW_HOTPATH");
+      expect(codes).toContain("LOCAL_DRIFT_WITHOUT_DAEMON");
+      expect(codes).toContain("UNDERUSED_CAPABILITIES");
+
+      const md = formatInsightsMarkdown(report);
+      expect(md).toContain("# Open Agent Vault — Real-Usage Insights (7d)");
+      expect(md).toContain("NETWORK_OR_PROXY_FRICTION");
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });

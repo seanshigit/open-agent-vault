@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 import {
   HELP_TEXT,
@@ -12,6 +14,7 @@ import {
   cmdDaemon,
   cmdDrive,
   cmdHistory,
+  cmdInsights,
   cmdMemory,
   cmdProject,
   cmdRevert,
@@ -21,6 +24,11 @@ import {
   cmdToken,
   cmdWatch,
 } from "./commands.mjs";
+import {
+  appendTelemetryEvent,
+  classifyError,
+  detectSystemProxyUrl,
+} from "./telemetry.mjs";
 import {
   decryptContent,
   encryptContent,
@@ -229,6 +237,7 @@ function parseFlags(argv) {
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+let runHttpRetries = 0;
 
 export async function fetchWithRetry(url, options = {}, retryOpts = {}) {
   const maxRetries = retryOpts.maxRetries ?? 2;
@@ -250,6 +259,7 @@ export async function fetchWithRetry(url, options = {}, retryOpts = {}) {
       lastErr = err;
       if (attempt === maxRetries) throw err;
     }
+    runHttpRetries += 1;
     const delay = baseDelayMs * (attempt + 1) + Math.floor(Math.random() * 40);
     await new Promise((r) => setTimeout(r, delay));
   }
@@ -553,10 +563,40 @@ const cliCtx = {
   PULL_CHUNK_SIZE,
 };
 
-async function main() {
-  const { positionals, flags } = parseFlags(process.argv.slice(2));
-  const [cmd, sub, ...rest] = positionals;
+function ensureProxyBootstrap() {
+  if (
+    process.env.OAV_PROXY_REEXEC === "1" ||
+    process.env.NODE_USE_ENV_PROXY === "1" ||
+    process.env.OAV_NO_PROXY === "1"
+  ) {
+    return;
+  }
+  const cmd = process.argv[2];
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return;
 
+  const proxyUrl = detectSystemProxyUrl();
+  if (!proxyUrl) return;
+
+  const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || "";
+  const noProxy = existingNoProxy
+    ? `${existingNoProxy},localhost,127.0.0.1,::1`
+    : "localhost,127.0.0.1,::1";
+
+  const res = spawnSync(process.execPath, process.argv.slice(1), {
+    stdio: "inherit",
+    env: {
+      ...process.env,
+      NODE_USE_ENV_PROXY: "1",
+      HTTP_PROXY: process.env.HTTP_PROXY || proxyUrl,
+      HTTPS_PROXY: process.env.HTTPS_PROXY || proxyUrl,
+      NO_PROXY: noProxy,
+      OAV_PROXY_REEXEC: "1",
+    },
+  });
+  process.exit(res.status ?? 1);
+}
+
+async function dispatchCommand(cmd, sub, rest, flags) {
   switch (cmd) {
     case "init": return cmdInit(flags);
     case "status": return cmdStatus(cliCtx);
@@ -575,8 +615,48 @@ async function main() {
     case "project": return cmdProject(cliCtx, sub || "list", rest, flags);
     case "context": return cmdContext(cliCtx, sub || "list", rest, flags);
     case "drive": return cmdDrive(cliCtx, sub || "list", rest, flags);
+    case "insights": return cmdInsights(cliCtx, flags);
     default:
       console.log(HELP_TEXT);
+      return null;
+  }
+}
+
+async function main() {
+  ensureProxyBootstrap();
+  const { positionals, flags } = parseFlags(process.argv.slice(2));
+  const [cmd, sub, ...rest] = positionals;
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+    console.log(HELP_TEXT);
+    return;
+  }
+
+  runHttpRetries = 0;
+  const startedAt = performance.now();
+  const proxyActive = process.env.NODE_USE_ENV_PROXY === "1";
+  try {
+    await dispatchCommand(cmd, sub, rest, flags);
+    if (cmd !== "watch") {
+      appendTelemetryEvent({
+        cmd,
+        sub: sub && !sub.startsWith("-") ? sub : undefined,
+        durationMs: performance.now() - startedAt,
+        ok: true,
+        httpRetries: runHttpRetries,
+        proxyActive,
+      });
+    }
+  } catch (err) {
+    appendTelemetryEvent({
+      cmd,
+      sub: sub && !sub.startsWith("-") ? sub : undefined,
+      durationMs: performance.now() - startedAt,
+      ok: false,
+      errorCategory: classifyError(err),
+      httpRetries: runHttpRetries,
+      proxyActive,
+    });
+    throw err;
   }
 }
 
