@@ -296,7 +296,11 @@ export function createApp() {
     const kind = c.req.param("kind");
     const slug = decodeURIComponent(c.req.param("slug"));
     if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
-    const deleted = await deleteVaultItem(c.env as VaultEnv, kind, slug);
+    const deleted = await deleteVaultItem(c.env as VaultEnv, kind, slug, {
+      actor: c.get("auth").actor,
+      action: "item.delete",
+      resource: `${kind}/${slug}`,
+    });
     if (!deleted) return c.json({ error: "Not found" }, 404);
     return c.json({ deleted: true });
   });
@@ -560,7 +564,12 @@ export function createApp() {
   });
 
   app.delete("/api/projects/:slug", async (c) => {
-    const deleted = await deleteProject(c.env as VaultEnv, c.req.param("slug"));
+    const slug = c.req.param("slug");
+    const deleted = await deleteProject(c.env as VaultEnv, slug, {
+      actor: c.get("auth").actor,
+      action: "project.delete",
+      resource: `project/${slug}`,
+    });
     if (!deleted) return c.json({ error: "Not found" }, 404);
     return c.json({ deleted: true });
   });
@@ -632,13 +641,13 @@ export function createApp() {
   });
 
   app.delete("/api/contexts/:slug", async (c) => {
-    const deleted = await deleteContext(c.env as VaultEnv, c.req.param("slug"));
-    if (!deleted) return c.json({ error: "Not found" }, 404);
-    await recordAudit(c.env as VaultEnv, {
+    const slug = c.req.param("slug");
+    const deleted = await deleteContext(c.env as VaultEnv, slug, {
       actor: c.get("auth").actor,
       action: "context.delete",
-      resource: `context/${c.req.param("slug")}`,
+      resource: `context/${slug}`,
     });
+    if (!deleted) return c.json({ error: "Not found" }, 404);
     return c.json({ deleted: true });
   });
 

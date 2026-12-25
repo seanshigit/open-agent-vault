@@ -98,11 +98,18 @@ export function appendTelemetryEvent(event, opts = {}) {
 
   try {
     fs.appendFileSync(filePath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-    const raw = fs.readFileSync(filePath, "utf8");
-    const lines = raw.split("\n").filter(Boolean);
-    if (lines.length > trimThreshold) {
-      const kept = lines.slice(-maxLines);
-      fs.writeFileSync(filePath, `${kept.join("\n")}\n`, { mode: 0o600 });
+    const trimBytes =
+      opts.trimBytes ??
+      (opts.trimThreshold !== undefined
+        ? Math.max(256, trimThreshold * 60)
+        : trimThreshold * 110);
+    if (fs.statSync(filePath).size > trimBytes) {
+      const raw = fs.readFileSync(filePath, "utf8");
+      const lines = raw.split("\n").filter(Boolean);
+      if (lines.length > trimThreshold) {
+        const kept = lines.slice(-maxLines);
+        fs.writeFileSync(filePath, `${kept.join("\n")}\n`, { mode: 0o600 });
+      }
     }
     return true;
   } catch {
@@ -152,6 +159,8 @@ export function buildInsightsData({
   localDrift = null,
   drivesCount = 0,
   daemonInstalled = false,
+  daemonRunning = undefined,
+  daemonErrLogLines = 0,
   days = 7,
   generatedAt = new Date().toISOString(),
 } = {}) {
@@ -250,6 +259,15 @@ export function buildInsightsData({
     });
   }
 
+  if (daemonInstalled && daemonRunning === false) {
+    frictions.push({
+      severity: "high",
+      code: "DAEMON_NOT_RUNNING",
+      evidence: `Background LaunchAgent is installed but not running${daemonErrLogLines > 0 ? ` (${daemonErrLogLines} error log line(s) in watch.err.log)` : ""}.`,
+      recommendation: "Inspect ~/.open-agent-vault-logs/watch.err.log and restart via `oav daemon install`.",
+    });
+  }
+
   if (localDrift && (localDrift.dirty > 0 || localDrift.localOnly > 0) && !daemonInstalled) {
     frictions.push({
       severity: "medium",
@@ -318,8 +336,11 @@ export function buildInsightsData({
       drift: localDrift,
       drivesCount,
       daemonInstalled,
+      daemonRunning: daemonRunning === undefined ? daemonInstalled : Boolean(daemonRunning),
+      daemonErrLogLines: Number(daemonErrLogLines) || 0,
     },
     frictions,
+    signals: frictions,
   };
 }
 

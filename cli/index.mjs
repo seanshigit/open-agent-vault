@@ -563,6 +563,20 @@ const cliCtx = {
   PULL_CHUNK_SIZE,
 };
 
+export function isLocalOnlyCommand(argv) {
+  const { positionals, flags } = parseFlags(argv || []);
+  const [cmd, sub] = positionals;
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || flags.help) return true;
+  if (cmd === "daemon") return true;
+  if (cmd === "rules" && (!sub || sub === "compile" || sub === "sync")) return true;
+  if (cmd === "drive" && (!sub || sub === "list" || sub === "detect" || sub === "add" || sub === "remove")) {
+    return true;
+  }
+  if (cmd === "insights" && Boolean(flags["local-only"])) return true;
+  if (cmd === "capture" && Boolean(flags["dry-run"])) return true;
+  return false;
+}
+
 function ensureProxyBootstrap() {
   if (
     process.env.OAV_PROXY_REEXEC === "1" ||
@@ -571,8 +585,7 @@ function ensureProxyBootstrap() {
   ) {
     return;
   }
-  const cmd = process.argv[2];
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return;
+  if (isLocalOnlyCommand(process.argv.slice(2))) return;
 
   const proxyUrl = detectSystemProxyUrl();
   if (!proxyUrl) return;

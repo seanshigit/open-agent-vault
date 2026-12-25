@@ -382,7 +382,11 @@ export async function upsertContext(
   };
 }
 
-export async function deleteContext(env: VaultEnv, rawSlug: string): Promise<boolean> {
+export async function deleteContext(
+  env: VaultEnv,
+  rawSlug: string,
+  audit?: AuditInput,
+): Promise<boolean> {
   const slug = validateContextSlug(rawSlug);
   const existing = await env.VAULT_DB.prepare(
     "SELECT id, r2_key FROM contexts WHERE slug = ?",
@@ -391,10 +395,15 @@ export async function deleteContext(env: VaultEnv, rawSlug: string): Promise<boo
     .first<{ id: string; r2_key: string }>();
 
   if (!existing) return false;
-  await Promise.all([
-    env.VAULT_BUCKET.delete(existing.r2_key),
-    env.VAULT_DB.prepare("DELETE FROM contexts WHERE id = ?").bind(existing.id).run(),
-  ]);
+  await env.VAULT_BUCKET.delete(existing.r2_key);
+
+  const deleteStmts: D1PreparedStatement[] = [
+    env.VAULT_DB.prepare("DELETE FROM contexts WHERE id = ?").bind(existing.id),
+  ];
+  if (audit) {
+    deleteStmts.push(buildAuditStatement(env.VAULT_DB, audit));
+  }
+  await env.VAULT_DB.batch(deleteStmts);
   return true;
 }
 

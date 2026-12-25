@@ -278,12 +278,68 @@ export function uninstallDaemon(opts = {}) {
   return { label: LAUNCH_AGENT_LABEL, plistPath, removed: true };
 }
 
+export function parseLaunchctlListLine(output, label = LAUNCH_AGENT_LABEL) {
+  if (typeof output !== "string" || !output.trim()) {
+    return { found: false, running: false, pid: null, lastExitStatus: null };
+  }
+  for (const line of output.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split(/\s+/);
+    if (cols.length >= 3 && cols[2] === label) {
+      const pidNum = cols[0] !== "-" && /^\d+$/.test(cols[0]) ? Number(cols[0]) : null;
+      const exitNum = cols[1] !== "-" && /^-?\d+$/.test(cols[1]) ? Number(cols[1]) : null;
+      return {
+        found: true,
+        running: pidNum !== null && pidNum > 0,
+        pid: pidNum,
+        lastExitStatus: exitNum,
+      };
+    }
+  }
+  return { found: false, running: false, pid: null, lastExitStatus: null };
+}
+
 export function getDaemonStatus(opts = {}) {
   const homeDir = opts.homeDir || os.homedir();
   const plistPath = getLaunchAgentPath(homeDir);
+  const errLogPath = path.join(homeDir, ".open-agent-vault-logs", "watch.err.log");
+  const installed = fs.existsSync(plistPath);
+
+  let errLogLines = 0;
+  if (fs.existsSync(errLogPath)) {
+    try {
+      const raw = fs.readFileSync(errLogPath, "utf8");
+      errLogLines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+    } catch {
+      errLogLines = 0;
+    }
+  }
+
+  let proc = { found: false, running: false, pid: null, lastExitStatus: null };
+  if (typeof opts.launchctlOutput === "string") {
+    proc = parseLaunchctlListLine(opts.launchctlOutput);
+  } else if (installed && process.platform === "darwin" && !opts.skipLaunchctl) {
+    try {
+      const out = execFileSync("launchctl", ["list"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 1500,
+      });
+      proc = parseLaunchctlListLine(out);
+    } catch {
+      proc = { found: false, running: false, pid: null, lastExitStatus: null };
+    }
+  }
+
   return {
     label: LAUNCH_AGENT_LABEL,
     plistPath,
-    installed: fs.existsSync(plistPath),
+    installed,
+    running: proc.running,
+    pid: proc.pid,
+    lastExitStatus: proc.lastExitStatus,
+    errLogLines,
+    errLogPath,
   };
 }

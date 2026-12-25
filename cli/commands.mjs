@@ -688,7 +688,13 @@ export async function cmdDaemon(sub, flags) {
   }
   if (sub === "status") {
     const st = getDaemonStatus();
-    console.log(`Daemon ${st.label}: ${st.installed ? "installed" : "not installed"} (${st.plistPath})`);
+    const runInfo = st.installed
+      ? st.running
+        ? `running (pid=${st.pid})`
+        : `stopped${st.lastExitStatus !== null ? ` (lastExit=${st.lastExitStatus})` : ""}`
+      : "not installed";
+    const errInfo = st.errLogLines > 0 ? `, errLogLines=${st.errLogLines}` : "";
+    console.log(`Daemon ${st.label}: ${st.installed ? "installed" : "not installed"}, ${runInfo}${errInfo} (${st.plistPath})`);
     return;
   }
   throw new Error("Usage: oav daemon <install|uninstall|status> [--debounce 3000]");
@@ -855,7 +861,7 @@ export async function cmdInsights(ctx, flags) {
   let remoteError = "";
   let auditLogs = [];
   let localDrift = null;
-  if (cfg) {
+  if (cfg && !flags["local-only"]) {
     try {
       const [statusRes, auditRes, itemsRes] = await Promise.all([
         ctx.apiRequest(cfg, "/api/summary"),
@@ -882,6 +888,7 @@ export async function cmdInsights(ctx, flags) {
     }
   }
 
+  const daemon = getDaemonStatus();
   const report = buildInsightsData({
     events,
     remoteStatus,
@@ -889,7 +896,9 @@ export async function cmdInsights(ctx, flags) {
     auditLogs,
     localDrift,
     drivesCount: Array.isArray(cfg?.drives) ? cfg.drives.length : 0,
-    daemonInstalled: getDaemonStatus().installed,
+    daemonInstalled: daemon.installed,
+    daemonRunning: daemon.running,
+    daemonErrLogLines: daemon.errLogLines,
     days,
   });
 

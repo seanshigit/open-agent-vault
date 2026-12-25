@@ -2,8 +2,11 @@ import { sha256Hex } from "./auth";
 import {
   VaultInputError,
   VaultStorageError,
+  buildAuditStatement,
   clampLimit,
+  deleteR2KeysBatch,
   parseTags,
+  type AuditInput,
   type VaultEnv,
 } from "./db";
 import { scanForSecrets, type SecretFinding } from "./redaction";
@@ -553,7 +556,11 @@ export async function searchProjectFiles(
   return mapped;
 }
 
-export async function deleteProject(env: VaultEnv, rawSlug: string): Promise<boolean> {
+export async function deleteProject(
+  env: VaultEnv,
+  rawSlug: string,
+  audit?: AuditInput,
+): Promise<boolean> {
   const slug = validateProjectSlug(rawSlug);
   const [projRes, filesRes] = await env.VAULT_DB.batch([
     env.VAULT_DB.prepare("SELECT slug FROM projects WHERE slug = ?").bind(slug),
@@ -563,13 +570,18 @@ export async function deleteProject(env: VaultEnv, rawSlug: string): Promise<boo
   if (!projRes?.results?.[0]) return false;
 
   const files = (filesRes?.results ?? []) as Array<{ r2_key: string }>;
-  if (files.length > 0) {
-    await Promise.all(files.map((f) => env.VAULT_BUCKET.delete(f.r2_key)));
-  }
+  await deleteR2KeysBatch(
+    env.VAULT_BUCKET,
+    files.map((f) => f.r2_key),
+  );
 
-  await env.VAULT_DB.batch([
+  const deleteStmts: D1PreparedStatement[] = [
     env.VAULT_DB.prepare("DELETE FROM project_files WHERE project_slug = ?").bind(slug),
     env.VAULT_DB.prepare("DELETE FROM projects WHERE slug = ?").bind(slug),
-  ]);
+  ];
+  if (audit) {
+    deleteStmts.push(buildAuditStatement(env.VAULT_DB, audit));
+  }
+  await env.VAULT_DB.batch(deleteStmts);
   return true;
 }

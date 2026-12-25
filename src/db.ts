@@ -927,23 +927,59 @@ export async function batchUpsertVaultItems(
   return { results, conflicts };
 }
 
+const R2_DELETE_CHUNK_SIZE = 1000;
+
+/**
+ * Deletes R2 objects in native batches of up to 1,000 keys so deleting large
+ * version histories or multi-file projects stays within Cloudflare Free-tier limits.
+ */
+export async function deleteR2KeysBatch(bucket: R2Bucket, keys: string[]): Promise<void> {
+  const unique = Array.from(new Set(keys.filter(Boolean)));
+  if (unique.length === 0) return;
+  if (unique.length === 1) {
+    await bucket.delete(unique[0]!);
+    return;
+  }
+  for (let i = 0; i < unique.length; i += R2_DELETE_CHUNK_SIZE) {
+    await bucket.delete(unique.slice(i, i + R2_DELETE_CHUNK_SIZE));
+  }
+}
+
 export async function deleteVaultItem(
   env: VaultEnv,
   kind: VaultItemKind,
   slug: string,
+  audit?: AuditInput,
 ): Promise<boolean> {
   const cleanSlug = normalizeSlug(slug);
-  const existing = await env.VAULT_DB.prepare(
-    "SELECT id, r2_key FROM vault_items WHERE kind = ? AND slug = ?",
-  )
-    .bind(kind, cleanSlug)
-    .first<{ id: string; r2_key: string }>();
-
-  if (!existing) return false;
-  await Promise.all([
-    env.VAULT_BUCKET.delete(existing.r2_key),
-    env.VAULT_DB.prepare("DELETE FROM vault_items WHERE id = ?").bind(existing.id).run(),
+  const [itemRes, verRes] = await env.VAULT_DB.batch([
+    env.VAULT_DB.prepare("SELECT id, r2_key FROM vault_items WHERE kind = ? AND slug = ?").bind(
+      kind,
+      cleanSlug,
+    ),
+    env.VAULT_DB.prepare("SELECT r2_key FROM vault_versions WHERE kind = ? AND slug = ?").bind(
+      kind,
+      cleanSlug,
+    ),
   ]);
+
+  const existing = (itemRes?.results?.[0] ?? null) as { id: string; r2_key: string } | null;
+  if (!existing) return false;
+
+  const versionKeys = ((verRes?.results ?? []) as Array<{ r2_key: string }>).map((v) => v.r2_key);
+  await deleteR2KeysBatch(env.VAULT_BUCKET, [existing.r2_key, ...versionKeys]);
+
+  const deleteStmts: D1PreparedStatement[] = [
+    env.VAULT_DB.prepare("DELETE FROM vault_items WHERE id = ?").bind(existing.id),
+    env.VAULT_DB.prepare("DELETE FROM vault_versions WHERE kind = ? AND slug = ?").bind(
+      kind,
+      cleanSlug,
+    ),
+  ];
+  if (audit) {
+    deleteStmts.push(buildAuditStatement(env.VAULT_DB, audit));
+  }
+  await env.VAULT_DB.batch(deleteStmts);
   return true;
 }
 

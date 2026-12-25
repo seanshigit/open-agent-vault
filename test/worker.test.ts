@@ -43,8 +43,12 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
       if (val === undefined) return null;
       return { text: async () => val };
     },
-    async delete(key: string) {
-      r2Store.delete(key);
+    async delete(keyOrKeys: string | string[]) {
+      if (Array.isArray(keyOrKeys)) {
+        for (const k of keyOrKeys) r2Store.delete(k);
+      } else {
+        r2Store.delete(keyOrKeys);
+      }
     },
   } as unknown as R2Bucket;
 
@@ -249,6 +253,10 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
             }
             return { results: rows as T[] };
           }
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM vault_items WHERE kind = ? AND slug = ?")) {
+            const row = tables.vault_items.get(`${args[0]}:${args[1]}`);
+            return { results: (row ? [row] : []) as T[] };
+          }
           if (normalized.startsWith("SELECT") && normalized.includes("FROM vault_items")) {
             let rows = Array.from(tables.vault_items.values());
             if (normalized.includes("kind = ?")) {
@@ -282,7 +290,7 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
           if (normalized.startsWith("SELECT * FROM sync_events")) {
             return { results: tables.sync_events as T[] };
           }
-          if (normalized.startsWith("SELECT * FROM vault_versions WHERE kind = ? AND slug = ?")) {
+          if (normalized.startsWith("SELECT") && normalized.includes("FROM vault_versions WHERE kind = ? AND slug = ?")) {
             const rows = tables.vault_versions
               .filter((v) => v.kind === args[0] && v.slug === args[1])
               .sort((a, b) => Number(b.version) - Number(a.version));
@@ -327,6 +335,13 @@ function createMockEnv(apiKey = "test-secret-token-123456") {
               }
             }
             return { meta: { changes: 0 } };
+          }
+          if (normalized.startsWith("DELETE FROM vault_versions WHERE kind = ? AND slug = ?")) {
+            const before = tables.vault_versions.length;
+            tables.vault_versions = tables.vault_versions.filter(
+              (v) => !(v.kind === args[0] && v.slug === args[1]),
+            );
+            return { meta: { changes: before - tables.vault_versions.length } };
           }
           if (normalized.startsWith("INSERT INTO memories")) {
             const [id, category, content, tags, source_agent, importance, updated_at, created_at] = args;

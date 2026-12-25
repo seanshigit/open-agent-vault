@@ -16,6 +16,8 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
     sync_events: [] as Array<Record<string, unknown>>,
   };
 
+  let r2DeleteCalls = 0;
+
   const VAULT_BUCKET = {
     async put(key: string, value: string) {
       r2Store.set(key, String(value));
@@ -25,8 +27,13 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
       const val = r2Store.get(key);
       return val === undefined ? null : { text: async () => val };
     },
-    async delete(key: string) {
-      r2Store.delete(key);
+    async delete(keyOrKeys: string | string[]) {
+      r2DeleteCalls += 1;
+      if (Array.isArray(keyOrKeys)) {
+        for (const k of keyOrKeys) r2Store.delete(k);
+      } else {
+        r2Store.delete(keyOrKeys);
+      }
     },
   } as unknown as R2Bucket;
 
@@ -69,7 +76,7 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
             }
             return null;
           }
-          if (n.startsWith("SELECT * FROM contexts WHERE slug = ?")) {
+          if (n.startsWith("SELECT") && n.includes("FROM contexts WHERE slug = ?")) {
             return (tables.contexts.get(String(args[0])) ?? null) as T | null;
           }
           return null;
@@ -77,7 +84,7 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
         async all<T>() {
           const n = sql.replace(/\s+/g, " ").trim();
           if (n.includes("MATCH ?")) throw new Error("FTS5 not supported in mock");
-          if (n.startsWith("SELECT * FROM vault_versions WHERE kind = ? AND slug = ?")) {
+          if (n.startsWith("SELECT") && n.includes("FROM vault_versions WHERE kind = ? AND slug = ?")) {
             return {
               results: tables.vault_versions
                 .filter((v) => v.kind === args[0] && v.slug === args[1])
@@ -100,6 +107,10 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
           if (n.startsWith("SELECT id, name, scopes, created_at, revoked_at, last_used_at FROM api_tokens")) {
             return { results: Array.from(tables.api_tokens.values()) as T[] };
           }
+          if (n.startsWith("SELECT") && n.includes("FROM vault_items WHERE kind = ? AND slug = ?")) {
+            const row = tables.vault_items.get(`${args[0]}:${args[1]}`);
+            return { results: (row ? [row] : []) as T[] };
+          }
           if (n.startsWith("SELECT") && n.includes("FROM vault_items")) {
             let rows = Array.from(tables.vault_items.values());
             if (n.includes("LIKE ?")) {
@@ -118,7 +129,11 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
             return { results: (row ? [row] : []) as T[] };
           }
           if (n.startsWith("SELECT") && n.includes("FROM project_files")) {
-            return { results: [] as T[] };
+            let rows = Array.from(tables.project_files.values());
+            if (n.includes("project_slug = ?")) {
+              rows = rows.filter((f) => f.project_slug === String(args[0]));
+            }
+            return { results: rows as T[] };
           }
           return { results: [] as T[] };
         },
@@ -188,6 +203,45 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
             tables.projects.set(String(slug), { slug, name, description, root_path, tags, file_count: 0, total_bytes: 0, source_device, updated_at, created_at });
             return { meta: { changes: 1 } };
           }
+          if (n.startsWith("DELETE FROM vault_items WHERE id = ?")) {
+            for (const [k, row] of tables.vault_items.entries()) {
+              if (row.id === args[0]) {
+                tables.vault_items.delete(k);
+                return { meta: { changes: 1 } };
+              }
+            }
+            return { meta: { changes: 0 } };
+          }
+          if (n.startsWith("DELETE FROM vault_versions WHERE kind = ? AND slug = ?")) {
+            const before = tables.vault_versions.length;
+            tables.vault_versions = tables.vault_versions.filter(
+              (v) => !(v.kind === args[0] && v.slug === args[1]),
+            );
+            return { meta: { changes: before - tables.vault_versions.length } };
+          }
+          if (n.startsWith("DELETE FROM project_files WHERE project_slug = ?")) {
+            let changes = 0;
+            for (const [k, row] of tables.project_files.entries()) {
+              if (row.project_slug === String(args[0])) {
+                tables.project_files.delete(k);
+                changes += 1;
+              }
+            }
+            return { meta: { changes } };
+          }
+          if (n.startsWith("DELETE FROM projects WHERE slug = ?")) {
+            const deleted = tables.projects.delete(String(args[0]));
+            return { meta: { changes: deleted ? 1 : 0 } };
+          }
+          if (n.startsWith("DELETE FROM contexts WHERE id = ?")) {
+            for (const [k, row] of tables.contexts.entries()) {
+              if (row.id === args[0]) {
+                tables.contexts.delete(k);
+                return { meta: { changes: 1 } };
+              }
+            }
+            return { meta: { changes: 0 } };
+          }
           return { meta: { changes: 0 } };
         },
       };
@@ -195,7 +249,15 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
     },
   } as unknown as D1Database;
 
-  return { VAULT_DB, VAULT_BUCKET, VAULT_NAME: "Open Agent Vault", VAULT_API_KEY: apiKey, _r2Store: r2Store };
+  return {
+    VAULT_DB,
+    VAULT_BUCKET,
+    VAULT_NAME: "Open Agent Vault",
+    VAULT_API_KEY: apiKey,
+    _r2Store: r2Store,
+    _tables: tables,
+    _getR2DeleteCalls: () => r2DeleteCalls,
+  };
 }
 
 describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallback & E2EE UI", () => {
@@ -500,5 +562,73 @@ describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallb
       env,
     );
     expect(tooManyPush.status).toBe(400);
+  });
+
+  it("deletes versioned items and 60-file projects leak-free with R2 batching, audit logs, and chunked UI export", async () => {
+    const env = createPlatformMockEnv();
+    const auth = { Authorization: "Bearer master-secret-key", "Content-Type": "application/json" };
+
+    // 1. Create a rule item updated 10x (10 version rows + 11 R2 blobs)
+    for (let v = 1; v <= 10; v += 1) {
+      const r = await app.request(
+        "/api/items/rule/purge-me.md",
+        { method: "PUT", headers: auth, body: JSON.stringify({ content: `# Version ${v}` }) },
+        env,
+      );
+      expect(r.status).toBe(200);
+    }
+    expect(env._tables.vault_versions.filter((v) => v.slug === "purge-me.md")).toHaveLength(10);
+    expect([...env._r2Store.keys()].filter((k) => k.includes("purge-me.md"))).toHaveLength(11);
+
+    const delItem = await app.request("/api/items/rule/purge-me.md", { method: "DELETE", headers: auth }, env);
+    expect(delItem.status).toBe(200);
+    expect(env._tables.vault_versions.filter((v) => v.slug === "purge-me.md")).toHaveLength(0);
+    expect([...env._r2Store.keys()].filter((k) => k.includes("purge-me.md"))).toHaveLength(0);
+    expect(env._getR2DeleteCalls()).toBe(1);
+
+    // Reverting a deleted item's version must 404 (no resurrection)
+    const rev = await app.request("/api/versions/rule/purge-me.md/1/revert", { method: "POST", headers: auth }, env);
+    expect(rev.status).toBe(404);
+    expect(env._tables.audit_logs.some((l) => l.action === "item.delete" && l.resource === "rule/purge-me.md")).toBe(true);
+
+    // 2. Seed 60-file project and delete it in 1 R2 batch op (Cloudflare Free-tier safe)
+    const now = new Date().toISOString();
+    env._tables.projects.set("big-proj", {
+      slug: "big-proj", name: "Big Proj", description: "", root_path: "/tmp/big", tags: "[]",
+      file_count: 60, total_bytes: 6000, source_device: "test", updated_at: now, created_at: now,
+    });
+    for (let i = 1; i <= 60; i += 1) {
+      const r2Key = `projects/big-proj/src/f${i}.ts`;
+      env._tables.project_files.set(`big-proj:src/f${i}.ts`, {
+        project_slug: "big-proj", rel_path: `src/f${i}.ts`, language: "typescript",
+        sha256: "abc", size_bytes: 100, r2_key: r2Key, symbols: "", preview: "", updated_at: now,
+      });
+      env._r2Store.set(r2Key, `export const f${i} = ${i};`);
+    }
+
+    const r2DeletesBefore = env._getR2DeleteCalls();
+    const delProj = await app.request("/api/projects/big-proj", { method: "DELETE", headers: auth }, env);
+    expect(delProj.status).toBe(200);
+    expect(env._getR2DeleteCalls() - r2DeletesBefore).toBe(1);
+    expect([...env._r2Store.keys()].filter((k) => k.startsWith("projects/big-proj/"))).toHaveLength(0);
+    expect(env._tables.audit_logs.some((l) => l.action === "project.delete" && l.resource === "project/big-proj")).toBe(true);
+
+    // 3. Context delete records batched audit log
+    await app.request(
+      "/api/contexts/tmp-ctx",
+      { method: "PUT", headers: auth, body: JSON.stringify({ content: "ephemeral" }) },
+      env,
+    );
+    const delCtx = await app.request("/api/contexts/tmp-ctx", { method: "DELETE", headers: auth }, env);
+    expect(delCtx.status).toBe(200);
+    expect(env._tables.audit_logs.some((l) => l.action === "context.delete" && l.resource === "context/tmp-ctx")).toBe(true);
+
+    // 4. Web UI uses Free-tier-safe chunked export (manifestOnly=1 + /api/export/blobs) and zero inline onclick=
+    const uiRes = await app.request("/", {}, env);
+    expect(uiRes.status).toBe(200);
+    const html = await uiRes.text();
+    expect(html).toContain("/api/export/bundle?manifestOnly=1");
+    expect(html).toContain("/api/export/blobs");
+    expect(html).not.toMatch(/\sonclick\s*=/i);
   });
 });

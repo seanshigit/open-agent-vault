@@ -649,7 +649,26 @@ export function renderDashboardHtml(vaultName: string): string {
     };
     $("exportBundleBtn").onclick = async () => {
       try {
-        const bundle = await api("/api/export/bundle");
+        const bundle = await api("/api/export/bundle?manifestOnly=1");
+        const keys = [
+          ...(bundle.items || []).map((it) => it.r2Key),
+          ...(bundle.contexts || []).map((cx) => cx.r2Key),
+        ].filter(Boolean);
+        const blobs = {};
+        for (let i = 0; i < keys.length; i += 25) {
+          const res = await api("/api/export/blobs", {
+            method: "POST",
+            body: JSON.stringify({ keys: keys.slice(i, i + 25) }),
+          });
+          Object.assign(blobs, res.blobs || {});
+        }
+        for (const it of bundle.items || []) {
+          if (it.r2Key && blobs[it.r2Key] !== undefined) it.content = blobs[it.r2Key];
+        }
+        for (const cx of bundle.contexts || []) {
+          if (cx.r2Key && blobs[cx.r2Key] !== undefined) cx.content = blobs[cx.r2Key];
+        }
+        delete bundle.manifestOnly;
         const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -657,7 +676,7 @@ export function renderDashboardHtml(vaultName: string): string {
         a.download = "open-agent-vault-bundle.json";
         a.click();
         URL.revokeObjectURL(url);
-        toast("Exported AI bundle JSON");
+        toast("Exported AI bundle JSON (" + keys.length + " blobs)");
       } catch (e) { toast(e.message); }
     };
     $("refreshBtn").onclick = () => loadAll().then(() => toast("Refreshed"));

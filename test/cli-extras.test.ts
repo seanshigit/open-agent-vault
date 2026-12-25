@@ -10,7 +10,7 @@ import { fetchExportBundle } from "../cli/commands.mjs";
 // @ts-expect-error -- CLI modules are plain ESM JS
 import { E2EE_PREFIX, decryptContent, encryptContent, isEncryptedEnvelope, resolvePassphrase } from "../cli/e2ee.mjs";
 // @ts-expect-error -- CLI modules are plain ESM JS
-import { apiRequest } from "../cli/index.mjs";
+import { apiRequest, isLocalOnlyCommand } from "../cli/index.mjs";
 // @ts-expect-error -- CLI modules are plain ESM JS
 import { SUPPORTED_TARGETS, compileAllTargets, compileRulesForTarget, parseSessionTranscript, redactSecrets, syncCompiledRules } from "../cli/adapters.mjs";
 // @ts-expect-error -- CLI modules are plain ESM JS
@@ -397,6 +397,80 @@ describe("Real-Usage Telemetry, Insights & macOS Proxy Auto-Detection (cli/telem
       const md = formatInsightsMarkdown(report);
       expect(md).toContain("# Open Agent Vault — Real-Usage Insights (7d)");
       expect(md).toContain("NETWORK_OR_PROXY_FRICTION");
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("skips proxy re-exec on local-only commands, uses O(1) statSync telemetry rotation, and surfaces dead daemon alerts", () => {
+    // 1. Local-only vs network command classification
+    expect(isLocalOnlyCommand([])).toBe(true);
+    expect(isLocalOnlyCommand(["--help"])).toBe(true);
+    expect(isLocalOnlyCommand(["daemon", "status"])).toBe(true);
+    expect(isLocalOnlyCommand(["drive", "list"])).toBe(true);
+    expect(isLocalOnlyCommand(["drive", "detect"])).toBe(true);
+    expect(isLocalOnlyCommand(["rules", "compile"])).toBe(true);
+    expect(isLocalOnlyCommand(["insights", "--local-only"])).toBe(true);
+    expect(isLocalOnlyCommand(["status"])).toBe(false);
+    expect(isLocalOnlyCommand(["push"])).toBe(false);
+    expect(isLocalOnlyCommand(["drive", "push"])).toBe(false);
+    expect(isLocalOnlyCommand(["insights"])).toBe(false);
+
+    // 2. O(1) telemetry append below threshold (0 full-file reads)
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "oav-liveops-"));
+    try {
+      const telFile = getTelemetryPath(tmpHome);
+      const line = `${JSON.stringify({ ts: "2026-12-26T00:00:00.000Z", cmd: "push", durationMs: 25, ok: true, extra: "x".repeat(40) })}\n`;
+      fs.writeFileSync(telFile, line.repeat(1500), "utf8");
+
+      let reads = 0;
+      const origRead = fs.readFileSync;
+      (fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = function patched(
+        p: fs.PathOrFileDescriptor,
+        ...rest: unknown[]
+      ) {
+        if (String(p) === telFile) reads += 1;
+        return (origRead as (...args: unknown[]) => unknown).call(fs, p, ...rest);
+      } as typeof fs.readFileSync;
+      try {
+        for (let i = 0; i < 20; i += 1) {
+          appendTelemetryEvent({ cmd: "status", durationMs: 10, ok: true }, { homeDir: tmpHome, env: {} });
+        }
+      } finally {
+        (fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = origRead;
+      }
+      expect(reads).toBe(0);
+
+      // 3. Live daemon health detection + DAEMON_NOT_RUNNING insight alert
+      installDaemon({ homeDir: tmpHome, skipLaunchctl: true });
+      const errLog = path.join(tmpHome, ".open-agent-vault-logs", "watch.err.log");
+      fs.writeFileSync(errLog, "Error: 503\nError: ETIMEDOUT\n", "utf8");
+
+      const dead = getDaemonStatus({
+        homeDir: tmpHome,
+        launchctlOutput: `-\t78\t${LAUNCH_AGENT_LABEL}\n`,
+      });
+      expect(dead.installed).toBe(true);
+      expect(dead.running).toBe(false);
+      expect(dead.pid).toBeNull();
+      expect(dead.lastExitStatus).toBe(78);
+      expect(dead.errLogLines).toBe(2);
+
+      const alive = getDaemonStatus({
+        homeDir: tmpHome,
+        launchctlOutput: `4242\t0\t${LAUNCH_AGENT_LABEL}\n`,
+      });
+      expect(alive.running).toBe(true);
+      expect(alive.pid).toBe(4242);
+
+      const insightReport = buildInsightsData({
+        events: [],
+        daemonInstalled: dead.installed,
+        daemonRunning: dead.running,
+        daemonErrLogLines: dead.errLogLines,
+      });
+      expect(insightReport.frictions.some((f: { code: string }) => f.code === "DAEMON_NOT_RUNNING")).toBe(true);
+      expect(insightReport.signals.some((s: { code: string }) => s.code === "DAEMON_NOT_RUNNING")).toBe(true);
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
