@@ -7,38 +7,185 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-deploy-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
+    name: CI & Security Gates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Validate local D1 migrations
+        env:
+          WRANGLER_HIDE_BANNER: "true"
+        run: npx wrangler d1 migrations apply VAULT_DB --local -y
+
+      - name: Guard runtime dependencies & One-Click Deploy config
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const deps = Object.keys(pkg.dependencies || {});
+          if (deps.length !== 1 || deps[0] !== "hono") {
+            console.error(
+              `FAIL: package.json runtime dependencies must be strictly ["hono"], got ${JSON.stringify(deps)}`
+            );
+            process.exit(1);
+          }
+          console.log(`OK: runtime dependencies strictly ${JSON.stringify(deps)}`);
+
+          const wranglerRaw = fs.readFileSync("wrangler.jsonc", "utf8");
+          if (/\bdatabase_id\b/i.test(wranglerRaw) || /\baccount_id\b/i.test(wranglerRaw)) {
+            console.error(
+              "FAIL: wrangler.jsonc must not contain hardcoded database_id or account_id (breaks One-Click Deploy)"
+            );
+            process.exit(1);
+          }
+          console.log("OK: wrangler.jsonc is clean for One-Click Deploy");
+          EOF
+
+      - name: Static security & README asset guards
+        run: |
+          set -euo pipefail
+
+          status=0
+          grep -rn "execSync" cli/ || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "FAIL: execSync is forbidden in cli/ (use execFileSync or spawnSync with arg arrays)."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning cli/ (exit $status)."
+            exit "$status"
+          fi
+          echo "OK: 0 execSync references in cli/"
+
+          status=0
+          grep -rnEi '(^|[[:space:]])onclick[[:space:]]*=|onclick=' src/ui* || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "FAIL: inline onclick= handler is forbidden in src/ui* (use addEventListener delegation)."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning src/ui* (exit $status)."
+            exit "$status"
+          fi
+          echo "OK: 0 inline onclick= handlers in src/ui*"
+
+          status=0
+          grep -rnE 'style="' src/ui/markup.ts src/ui/client.ts || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo 'FAIL: inline style="..." attribute is forbidden in src/ui/markup.ts and src/ui/client.ts (strict CSP3 nonce policy).'
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning src/ui/markup.ts & src/ui/client.ts (exit $status)."
+            exit "$status"
+          fi
+          echo 'OK: 0 inline style="..." attributes in src/ui/markup.ts & src/ui/client.ts'
+
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+
+          const readme = fs.readFileSync("README.md", "utf8");
+          const allMatches =
+            readme.match(/https:\/\/cdn\.jsdelivr\.net\/gh\/seanshigit\/open-agent-vault[^\s"'<>]*/g) || [];
+          const pinnedMatches =
+            readme.match(/https:\/\/cdn\.jsdelivr\.net\/gh\/seanshigit\/open-agent-vault@[0-9a-f]{7,40}\/assets\/[^\s"'<>]+/g) || [];
+          if (allMatches.length !== 4 || pinnedMatches.length !== 4) {
+            console.error(
+              `FAIL: README.md must contain exactly 4 commit-pinned jsDelivr asset images (found total=${allMatches.length}, pinned=${pinnedMatches.length})`
+            );
+            process.exit(1);
+          }
+          console.log("OK: README.md has exactly 4 commit-pinned jsDelivr images");
+          EOF
+
+      - name: Worker bundle dry-run & size ceiling (< 260 KiB raw / < 60 KiB gzip)
+        env:
+          WRANGLER_HIDE_BANNER: "true"
+        run: |
+          set -euo pipefail
+          DRY_RUN_LOG="$(mktemp)"
+          trap 'rm -f "$DRY_RUN_LOG"' EXIT
+          npx wrangler deploy --dry-run 2>&1 | tee "$DRY_RUN_LOG"
+
+          node --input-type=module - "$DRY_RUN_LOG" <<'EOF'
+          import fs from "node:fs";
+
+          const output = fs.readFileSync(process.argv[2], "utf8");
+          const m = output.match(
+            /Total Upload:\s*([0-9.]+)\s*(B|KiB|KB|MiB|MB)\s*\/\s*gzip:\s*([0-9.]+)\s*(B|KiB|KB|MiB|MB)/i
+          );
+          if (!m) {
+            console.error("FAIL: Could not parse 'Total Upload: ... / gzip: ...' from wrangler deploy --dry-run output.");
+            process.exit(1);
+          }
+          const toKiB = (val, unit) => {
+            const n = Number(val);
+            switch (unit.toLowerCase()) {
+              case "b":
+                return n / 1024;
+              case "kib":
+              case "kb":
+                return n;
+              case "mib":
+              case "mb":
+                return n * 1024;
+              default:
+                throw new Error(`Unsupported unit: ${unit}`);
+            }
+          };
+          const rawKiB = toKiB(m[1], m[2]);
+          const gzipKiB = toKiB(m[3], m[4]);
+          const RAW_MAX = 260;
+          const GZIP_MAX = 60;
+          if (!(rawKiB < RAW_MAX) || !(gzipKiB < GZIP_MAX)) {
+            console.error(
+              `FAIL: Worker bundle exceeds ceiling — raw=${rawKiB.toFixed(2)} KiB (limit < ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (limit < ${GZIP_MAX} KiB)`
+            );
+            process.exit(1);
+          }
+          console.log(
+            `OK: Worker bundle within ceiling — raw=${rawKiB.toFixed(2)} KiB (< ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (< ${GZIP_MAX} KiB)`
+          );
+          EOF
 
   deploy:
+    name: Optional Cloudflare Deploy
     needs: test
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Check Cloudflare credentials
         id: check
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping deploy: CLOUDFLARE_API_TOKEN secret is not set."
+            echo "Skipping deploy: CLOUDFLARE_API_TOKEN and/or CLOUDFLARE_ACCOUNT_ID secret is not set."
           fi
 
       - uses: actions/checkout@v4
@@ -50,14 +197,16 @@ jobs:
           node-version: 20
           cache: npm
 
-      - run: npm ci
+      - name: Install dependencies
         if: steps.check.outputs.configured == 'true'
+        run: npm ci
 
-      - name: Apply D1 migrations
+      - name: Apply remote D1 migrations
         if: steps.check.outputs.configured == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: "true"
         run: npx wrangler d1 migrations apply VAULT_DB --remote -y
 
       - name: Deploy Worker

@@ -16,6 +16,7 @@ import {
   upsertVaultItem,
   type VaultEnv,
 } from "./db";
+import { recordMcpUsage } from "./insights";
 import { hasScope, type AuthPrincipal } from "./platform";
 import { getProjectFile, listProjects, searchProjectFiles } from "./projects";
 import { VaultSecretError, assertNoSecrets } from "./redaction";
@@ -270,10 +271,20 @@ function isToolVisible(toolName: string, scopes: string[]): boolean {
   return false;
 }
 
+function getMcpToolMode(toolName: string | undefined): "read" | "write" | null {
+  if (!toolName) return null;
+  if (MCP_WRITE_TOOLS.has(toolName)) return "write";
+  if (MCP_READ_TOOLS.has(toolName) || toolName === "project_search" || toolName === "project_get_file") {
+    return "read";
+  }
+  return null;
+}
+
 export async function handleMcpRequest(
   env: VaultEnv,
   req: JsonRpcRequest,
   auth: AuthPrincipal = { actor: "master", scopes: ["admin"] },
+  opts?: { waitUntil?: (p: Promise<unknown>) => void },
 ): Promise<JsonRpcResponse | null> {
   const id = req.id ?? null;
 
@@ -321,214 +332,234 @@ export async function handleMcpRequest(
       };
     }
 
-    try {
-      switch (toolName) {
-        case "vault_list_items": {
-          const items = await listVaultItems(env, {
-            kind: isKind(args.kind) ? args.kind : undefined,
-            query: asString(args.query),
-            limit: asNumber(args.limit),
-          });
-          return { jsonrpc: "2.0", id, result: textResult({ items }) };
+    const toolMode = getMcpToolMode(toolName);
+    const finish = async (res: JsonRpcResponse): Promise<JsonRpcResponse> => {
+      if (toolName && toolMode) {
+        const isError = Boolean(
+          (res.result as { isError?: boolean } | undefined)?.isError || res.error,
+        );
+        const p = recordMcpUsage(env, toolName, toolMode, auth.actor, isError).catch(() => {});
+        if (opts?.waitUntil) {
+          opts.waitUntil(p);
+        } else {
+          await p;
         }
+      }
+      return res;
+    };
 
-        case "vault_get_item": {
-          if (!isKind(args.kind) || !asString(args.slug)) {
-            return { jsonrpc: "2.0", id, result: textResult("kind and slug are required", true) };
+    const runTool = async (): Promise<JsonRpcResponse> => {
+      try {
+        switch (toolName) {
+          case "vault_list_items": {
+            const items = await listVaultItems(env, {
+              kind: isKind(args.kind) ? args.kind : undefined,
+              query: asString(args.query),
+              limit: asNumber(args.limit),
+            });
+            return { jsonrpc: "2.0", id, result: textResult({ items }) };
           }
-          const item = await getVaultItem(env, args.kind, args.slug as string);
-          if (!item) {
-            return { jsonrpc: "2.0", id, result: textResult("Item not found", true) };
-          }
-          return { jsonrpc: "2.0", id, result: textResult(item) };
-        }
 
-        case "vault_put_item": {
-          const content = asString(args.content);
-          if (!isKind(args.kind) || !asString(args.slug) || content === undefined) {
+          case "vault_get_item": {
+            if (!isKind(args.kind) || !asString(args.slug)) {
+              return { jsonrpc: "2.0", id, result: textResult("kind and slug are required", true) };
+            }
+            const item = await getVaultItem(env, args.kind, args.slug as string);
+            if (!item) {
+              return { jsonrpc: "2.0", id, result: textResult("Item not found", true) };
+            }
+            return { jsonrpc: "2.0", id, result: textResult(item) };
+          }
+
+          case "vault_put_item": {
+            const content = asString(args.content);
+            if (!isKind(args.kind) || !asString(args.slug) || content === undefined) {
+              return {
+                jsonrpc: "2.0",
+                id,
+                result: textResult("kind, slug, and content are required", true),
+              };
+            }
+            assertNoSecrets(content, false, "Upload blocked: secret patterns detected");
+            const saved = await upsertVaultItem(env, {
+              kind: args.kind,
+              slug: args.slug as string,
+              title: asString(args.title),
+              content,
+              targetPath: asString(args.targetPath),
+              tags: asStringArray(args.tags),
+              sourceDevice: "mcp",
+              audit: {
+                actor: auth.actor,
+                action: "mcp.vault_put_item",
+                resource: `${args.kind}/${args.slug}`,
+              },
+            });
+            return { jsonrpc: "2.0", id, result: textResult(saved) };
+          }
+
+          case "memory_save": {
+            const content = asString(args.content);
+            if (!content?.trim()) {
+              return { jsonrpc: "2.0", id, result: textResult("content is required", true) };
+            }
+            assertNoSecrets(content, false, "Save blocked: secret patterns detected");
+            const memory = await createMemory(env, {
+              content,
+              category: asString(args.category),
+              tags: asStringArray(args.tags),
+              importance: asNumber(args.importance),
+              sourceAgent: asString(args.sourceAgent) || "mcp",
+              audit: { actor: auth.actor, action: "mcp.memory_save", resource: "" },
+            });
+            return { jsonrpc: "2.0", id, result: textResult(memory) };
+          }
+
+          case "memory_search": {
+            const memories = await listMemories(env, {
+              category: asString(args.category),
+              query: asString(args.query),
+              limit: asNumber(args.limit),
+            });
+            return { jsonrpc: "2.0", id, result: textResult({ memories }) };
+          }
+
+          case "task_log": {
+            const title = asString(args.title);
+            if (!title?.trim()) {
+              return { jsonrpc: "2.0", id, result: textResult("title is required", true) };
+            }
+            const notes = asString(args.notes);
+            assertNoSecrets([title, notes ?? ""].join("\n"), false, "Save blocked: secret patterns detected");
+            const task = await upsertTask(env, {
+              id: asString(args.id),
+              title,
+              status: isTaskStatus(args.status) ? args.status : undefined,
+              notes,
+              project: asString(args.project),
+              tags: asStringArray(args.tags),
+              sourceAgent: asString(args.sourceAgent) || "mcp",
+              audit: { actor: auth.actor, action: "mcp.task_log", resource: "" },
+            });
+            return { jsonrpc: "2.0", id, result: textResult(task) };
+          }
+
+          case "task_list": {
+            const tasks = await listTasks(env, {
+              status: isTaskStatus(args.status) ? args.status : undefined,
+              project: asString(args.project),
+              query: asString(args.query),
+              limit: asNumber(args.limit),
+            });
+            return { jsonrpc: "2.0", id, result: textResult({ tasks }) };
+          }
+
+          case "project_list": {
+            const projects = await listProjects(env, {
+              query: asString(args.query),
+              limit: asNumber(args.limit),
+            });
+            return { jsonrpc: "2.0", id, result: textResult({ projects }) };
+          }
+
+          case "project_search": {
+            const query = asString(args.query);
+            if (!query?.trim()) {
+              return { jsonrpc: "2.0", id, result: textResult("query is required", true) };
+            }
+            const files = await searchProjectFiles(env, {
+              query,
+              project: asString(args.project),
+              limit: asNumber(args.limit),
+            });
+            return { jsonrpc: "2.0", id, result: textResult({ files }) };
+          }
+
+          case "project_get_file": {
+            const project = asString(args.project);
+            const relPath = asString(args.path);
+            if (!project || !relPath) {
+              return { jsonrpc: "2.0", id, result: textResult("project and path are required", true) };
+            }
+            const file = await getProjectFile(env, project, relPath);
+            if (!file) {
+              return { jsonrpc: "2.0", id, result: textResult("Project file not found", true) };
+            }
+            return { jsonrpc: "2.0", id, result: textResult(file) };
+          }
+
+          case "context_save": {
+            const slug = asString(args.slug);
+            const content = asString(args.content);
+            if (!slug || !content?.trim()) {
+              return { jsonrpc: "2.0", id, result: textResult("slug and content are required", true) };
+            }
+            const saved = await upsertContext(env, {
+              slug,
+              title: asString(args.title),
+              summary: asString(args.summary),
+              content,
+              append: Boolean(args.append),
+              project: asString(args.project),
+              sourceAgent: asString(args.sourceAgent) || "mcp",
+              tags: asStringArray(args.tags),
+              allowSecrets: false,
+              audit: { actor: auth.actor, action: "mcp.context_save", resource: `context/${slug}` },
+            });
+            return { jsonrpc: "2.0", id, result: textResult(saved) };
+          }
+
+          case "context_list": {
+            const contexts = await listContexts(env, {
+              query: asString(args.query),
+              project: asString(args.project),
+              sourceAgent: asString(args.sourceAgent),
+              limit: asNumber(args.limit),
+            });
+            return { jsonrpc: "2.0", id, result: textResult({ contexts }) };
+          }
+
+          case "context_get": {
+            const slug = asString(args.slug);
+            if (!slug) {
+              return { jsonrpc: "2.0", id, result: textResult("slug is required", true) };
+            }
+            const ctx = await getContext(env, slug);
+            if (!ctx) {
+              return { jsonrpc: "2.0", id, result: textResult("Context not found", true) };
+            }
+            const fmt = asString(args.format) === "json" ? "json" : "markdown";
             return {
               jsonrpc: "2.0",
               id,
-              result: textResult("kind, slug, and content are required", true),
+              result: textResult(fmt === "json" ? ctx : formatContextMarkdown(ctx)),
             };
           }
-          assertNoSecrets(content, false, "Upload blocked: secret patterns detected");
-          const saved = await upsertVaultItem(env, {
-            kind: args.kind,
-            slug: args.slug as string,
-            title: asString(args.title),
-            content,
-            targetPath: asString(args.targetPath),
-            tags: asStringArray(args.tags),
-            sourceDevice: "mcp",
-            audit: {
-              actor: auth.actor,
-              action: "mcp.vault_put_item",
-              resource: `${args.kind}/${args.slug}`,
-            },
-          });
-          return { jsonrpc: "2.0", id, result: textResult(saved) };
-        }
 
-        case "memory_save": {
-          const content = asString(args.content);
-          if (!content?.trim()) {
-            return { jsonrpc: "2.0", id, result: textResult("content is required", true) };
-          }
-          assertNoSecrets(content, false, "Save blocked: secret patterns detected");
-          const memory = await createMemory(env, {
-            content,
-            category: asString(args.category),
-            tags: asStringArray(args.tags),
-            importance: asNumber(args.importance),
-            sourceAgent: asString(args.sourceAgent) || "mcp",
-            audit: { actor: auth.actor, action: "mcp.memory_save", resource: "" },
-          });
-          return { jsonrpc: "2.0", id, result: textResult(memory) };
+          default:
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32601, message: `Unknown tool: ${toolName ?? "(missing)"}` },
+            };
         }
-
-        case "memory_search": {
-          const memories = await listMemories(env, {
-            category: asString(args.category),
-            query: asString(args.query),
-            limit: asNumber(args.limit),
-          });
-          return { jsonrpc: "2.0", id, result: textResult({ memories }) };
-        }
-
-        case "task_log": {
-          const title = asString(args.title);
-          if (!title?.trim()) {
-            return { jsonrpc: "2.0", id, result: textResult("title is required", true) };
-          }
-          const notes = asString(args.notes);
-          assertNoSecrets([title, notes ?? ""].join("\n"), false, "Save blocked: secret patterns detected");
-          const task = await upsertTask(env, {
-            id: asString(args.id),
-            title,
-            status: isTaskStatus(args.status) ? args.status : undefined,
-            notes,
-            project: asString(args.project),
-            tags: asStringArray(args.tags),
-            sourceAgent: asString(args.sourceAgent) || "mcp",
-            audit: { actor: auth.actor, action: "mcp.task_log", resource: "" },
-          });
-          return { jsonrpc: "2.0", id, result: textResult(task) };
-        }
-
-        case "task_list": {
-          const tasks = await listTasks(env, {
-            status: isTaskStatus(args.status) ? args.status : undefined,
-            project: asString(args.project),
-            query: asString(args.query),
-            limit: asNumber(args.limit),
-          });
-          return { jsonrpc: "2.0", id, result: textResult({ tasks }) };
-        }
-
-        case "project_list": {
-          const projects = await listProjects(env, {
-            query: asString(args.query),
-            limit: asNumber(args.limit),
-          });
-          return { jsonrpc: "2.0", id, result: textResult({ projects }) };
-        }
-
-        case "project_search": {
-          const query = asString(args.query);
-          if (!query?.trim()) {
-            return { jsonrpc: "2.0", id, result: textResult("query is required", true) };
-          }
-          const files = await searchProjectFiles(env, {
-            query,
-            project: asString(args.project),
-            limit: asNumber(args.limit),
-          });
-          return { jsonrpc: "2.0", id, result: textResult({ files }) };
-        }
-
-        case "project_get_file": {
-          const project = asString(args.project);
-          const relPath = asString(args.path);
-          if (!project || !relPath) {
-            return { jsonrpc: "2.0", id, result: textResult("project and path are required", true) };
-          }
-          const file = await getProjectFile(env, project, relPath);
-          if (!file) {
-            return { jsonrpc: "2.0", id, result: textResult("Project file not found", true) };
-          }
-          return { jsonrpc: "2.0", id, result: textResult(file) };
-        }
-
-        case "context_save": {
-          const slug = asString(args.slug);
-          const content = asString(args.content);
-          if (!slug || !content?.trim()) {
-            return { jsonrpc: "2.0", id, result: textResult("slug and content are required", true) };
-          }
-          const saved = await upsertContext(env, {
-            slug,
-            title: asString(args.title),
-            summary: asString(args.summary),
-            content,
-            append: Boolean(args.append),
-            project: asString(args.project),
-            sourceAgent: asString(args.sourceAgent) || "mcp",
-            tags: asStringArray(args.tags),
-            allowSecrets: false,
-            audit: { actor: auth.actor, action: "mcp.context_save", resource: `context/${slug}` },
-          });
-          return { jsonrpc: "2.0", id, result: textResult(saved) };
-        }
-
-        case "context_list": {
-          const contexts = await listContexts(env, {
-            query: asString(args.query),
-            project: asString(args.project),
-            sourceAgent: asString(args.sourceAgent),
-            limit: asNumber(args.limit),
-          });
-          return { jsonrpc: "2.0", id, result: textResult({ contexts }) };
-        }
-
-        case "context_get": {
-          const slug = asString(args.slug);
-          if (!slug) {
-            return { jsonrpc: "2.0", id, result: textResult("slug is required", true) };
-          }
-          const ctx = await getContext(env, slug);
-          if (!ctx) {
-            return { jsonrpc: "2.0", id, result: textResult("Context not found", true) };
-          }
-          const fmt = asString(args.format) === "json" ? "json" : "markdown";
+      } catch (err) {
+        if (err instanceof VaultSecretError) {
           return {
             jsonrpc: "2.0",
             id,
-            result: textResult(fmt === "json" ? ctx : formatContextMarkdown(ctx)),
+            result: textResult({ error: err.message, secrets: err.secrets }, true),
           };
         }
-
-        default:
-          return {
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32601, message: `Unknown tool: ${toolName ?? "(missing)"}` },
-          };
-      }
-    } catch (err) {
-      if (err instanceof VaultSecretError) {
         return {
           jsonrpc: "2.0",
           id,
-          result: textResult({ error: err.message, secrets: err.secrets }, true),
+          result: textResult(err instanceof Error ? err.message : "Tool execution failed", true),
         };
       }
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: textResult(err instanceof Error ? err.message : "Tool execution failed", true),
-      };
-    }
+    };
+
+    return finish(await runTool());
   }
 
   return {

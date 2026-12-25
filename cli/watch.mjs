@@ -22,6 +22,181 @@ function expandHome(p, homeDir = os.homedir()) {
   return path.resolve(p);
 }
 
+function resolveCanonicalWatchPath(targetAbs) {
+  const parts = [];
+  let cur = path.resolve(targetAbs);
+  while (true) {
+    try {
+      fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        const parent = path.dirname(cur);
+        if (parent === cur) return path.resolve(targetAbs);
+        parts.push(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      return null;
+    }
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      return null;
+    }
+  }
+}
+
+const DEFAULT_WATCH_RULES = [
+  { slug: "codex/AGENTS.md", targetPath: "~/.codex/AGENTS.md" },
+  { slug: "antigravity/AGENTS.md", targetPath: "~/.gemini/config/AGENTS.md" },
+  { slug: "claude/CLAUDE.md", targetPath: "~/.claude/CLAUDE.md" },
+];
+const DEFAULT_WATCH_SKILL_ROOTS = ["~/.agents/skills"];
+const VALID_AUTO_MIRROR_DRIVE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+export function validateAutoMirrorTarget(raw) {
+  if (raw === undefined || raw === null || raw === false || raw === "") return "";
+  if (raw === true) return "all";
+  if (typeof raw !== "string") {
+    throw new Error("Invalid --auto-mirror value: expected 'all' or drive name");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "all") return "all";
+  if (
+    trimmed.startsWith("-") ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    !VALID_AUTO_MIRROR_DRIVE.test(trimmed)
+  ) {
+    throw new Error(`Invalid --auto-mirror drive name: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+/**
+ * Maps raw fs.watch changed file paths directly to the exact subset of affected vault assets.
+ * Enforces canonical symlink containment and signals graceful full-push fallback on deletions or dir events.
+ */
+export function resolveWatchTargets(changedFiles, cfg = {}, homeDir = os.homedir()) {
+  if (!Array.isArray(changedFiles) || changedFiles.length === 0) {
+    return { fallback: true, reason: "empty", targets: [] };
+  }
+  if (changedFiles.length > 20) {
+    return { fallback: true, reason: "batch_too_large", targets: [] };
+  }
+
+  const ruleMap = new Map();
+  for (const r of cfg.rules || DEFAULT_WATCH_RULES) {
+    if (!r?.targetPath || !r?.slug) continue;
+    const canon = resolveCanonicalWatchPath(expandHome(r.targetPath, homeDir));
+    if (canon) {
+      ruleMap.set(canon, {
+        kind: "rule",
+        slug: r.slug,
+        title: path.basename(r.slug),
+        targetPath: r.targetPath,
+      });
+    }
+  }
+
+  const knowledgeMap = new Map();
+  for (const k of cfg.knowledge || []) {
+    if (!k?.targetPath || !k?.slug) continue;
+    const canon = resolveCanonicalWatchPath(expandHome(k.targetPath, homeDir));
+    if (canon) {
+      knowledgeMap.set(canon, {
+        kind: "knowledge",
+        slug: k.slug,
+        title: k.title || path.basename(k.slug),
+        targetPath: k.targetPath,
+      });
+    }
+  }
+
+  const skillRoots = [];
+  for (const root of cfg.skillRoots || DEFAULT_WATCH_SKILL_ROOTS) {
+    if (!root) continue;
+    const canon = resolveCanonicalWatchPath(expandHome(root, homeDir));
+    if (canon) skillRoots.push({ root: root.replace(/\/+$/, ""), canon });
+  }
+
+  const matched = new Map();
+
+  for (const rawFile of changedFiles) {
+    if (!rawFile || isIgnoredWatchEvent(rawFile)) continue;
+    const abs = expandHome(String(rawFile), homeDir);
+    let lst;
+    try {
+      lst = fs.lstatSync(abs);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        return { fallback: true, reason: "dir_or_deleted", targets: [] };
+      }
+      continue;
+    }
+
+    let real;
+    try {
+      real = fs.realpathSync(abs);
+    } catch {
+      // Dangling symlink: ignore safely (never escape configured roots)
+      continue;
+    }
+
+    let st;
+    try {
+      st = fs.statSync(real);
+    } catch {
+      return { fallback: true, reason: "dir_or_deleted", targets: [] };
+    }
+    if (st.isDirectory()) {
+      return { fallback: true, reason: "dir_or_deleted", targets: [] };
+    }
+    if (!st.isFile()) continue;
+
+    // 1. Exact rule match
+    const ruleHit = ruleMap.get(real);
+    if (ruleHit) {
+      matched.set(`rule:${ruleHit.slug}`, { ...ruleHit, absPath: real });
+      continue;
+    }
+
+    // 2. Exact knowledge match
+    const knowHit = knowledgeMap.get(real);
+    if (knowHit) {
+      matched.set(`knowledge:${knowHit.slug}`, { ...knowHit, absPath: real });
+      continue;
+    }
+
+    // 3. Skill root match (<skillDir>/SKILL.md strictly 2 segments inside canonical root)
+    for (const sr of skillRoots) {
+      const rel = path.relative(sr.canon, real);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      // If event path was a symlink, ensure both link location and canonical target stay inside root
+      if (lst.isSymbolicLink()) {
+        const relLink = path.relative(sr.canon, abs);
+        if (!relLink || relLink.startsWith("..") || path.isAbsolute(relLink)) continue;
+      }
+      const segs = rel.split(path.sep);
+      if (segs.length === 2 && segs[1] === "SKILL.md" && segs[0] && segs[0] !== "." && segs[0] !== "..") {
+        const slug = `${segs[0]}/SKILL.md`;
+        matched.set(`skill:${slug}`, {
+          kind: "skill",
+          slug,
+          title: segs[0],
+          targetPath: `${sr.root}/${slug}`,
+          absPath: real,
+        });
+        break;
+      }
+    }
+  }
+
+  return { fallback: false, targets: Array.from(matched.values()) };
+}
+
 /**
  * Coalesces bursts of rapid file edit events into a single debounced flush.
  * Guarantees no overlapping async flushes and schedules one trailing flush if new events arrive mid-flight.
@@ -190,7 +365,11 @@ export function generateLaunchAgentPlist(opts = {}) {
   const errLogPath = opts.errLogPath || path.join(logDir, "watch.err.log");
   const proxyUrl = opts.proxyUrl !== undefined ? opts.proxyUrl : detectSystemProxyUrl();
 
+  const autoMirror = validateAutoMirrorTarget(opts.autoMirror);
   const args = [nodeBin, cliPath, "watch", "--debounce", String(debounceMs)];
+  if (autoMirror) {
+    args.push("--auto-mirror", autoMirror);
+  }
   const envVars = {
     HOME: homeDir,
     PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -237,10 +416,12 @@ export function installDaemon(opts = {}) {
   const plistPath = getLaunchAgentPath(homeDir);
   const logDir = path.join(homeDir, ".open-agent-vault-logs");
   fs.mkdirSync(path.dirname(plistPath), { recursive: true });
-  fs.mkdirSync(logDir, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(logDir, 0o700); } catch { /* ignore on non-POSIX */ }
 
   const plist = generateLaunchAgentPlist({ ...opts, homeDir });
-  fs.writeFileSync(plistPath, plist, "utf8");
+  fs.writeFileSync(plistPath, plist, { encoding: "utf8", mode: 0o600 });
+  try { fs.chmodSync(plistPath, 0o600); } catch { /* ignore on non-POSIX */ }
 
   let loaded = false;
   if (process.platform === "darwin" && !opts.skipLaunchctl) {

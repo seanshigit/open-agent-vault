@@ -1,5 +1,4 @@
 import { Hono, type MiddlewareHandler } from "hono";
-import { cors } from "hono/cors";
 import { extractBearerToken, timingSafeEqualStrings } from "./auth";
 import {
   VaultConflictError,
@@ -39,10 +38,12 @@ import {
   upsertContext,
 } from "./contexts";
 import { exportVaultBlobs, exportVaultBundle } from "./export";
+import { getVaultInsights, ingestTelemetryEvents } from "./insights";
 import { handleMcpRequest } from "./mcp";
 import {
   authenticateScopedToken,
   createApiToken,
+  getVaultItemVersion,
   handleWebhookIngress,
   hasScope,
   listApiTokens,
@@ -63,24 +64,93 @@ import {
   syncProjectFiles,
 } from "./projects";
 import { VaultSecretError, assertNoSecrets, scanForSecrets } from "./redaction";
+import {
+  VaultPayloadTooLargeError,
+  applyNonceToHtml,
+  applySecurityHeaders,
+  createCspNonce,
+  createEdgeRateLimiter,
+  createStrictCorsMiddleware,
+  safeDecodeURIComponent,
+  type RateLimiterOptions,
+} from "./security";
 import { renderDashboardHtml } from "./ui";
 
 type AppBindings = Cloudflare.Env & {
   VAULT_API_KEY?: string;
+  CORS_ALLOWED_ORIGINS?: string;
 };
 
 type AppVariables = {
   auth: AuthPrincipal;
+  cspNonce?: string;
 };
 
-export function createApp() {
-  const app = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+export interface CreateAppOptions {
+  rateLimit?: RateLimiterOptions;
+}
 
-  app.use("/api/*", cors());
-  app.use("/mcp", cors());
+function validateVersionSlug(rawEncoded: string): string {
+  const decoded = safeDecodeURIComponent(rawEncoded);
+  if (
+    decoded.includes("\0") ||
+    decoded.includes("\\") ||
+    decoded.split("/").some((seg) => seg === "..") ||
+    decoded.length > 256
+  ) {
+    throw new VaultInputError("Invalid slug");
+  }
+  const clean = normalizeSlug(decoded);
+  if (!clean) throw new VaultInputError("Invalid slug");
+  return clean;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
+  const app = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+  const rateLimiter = createEdgeRateLimiter(options.rateLimit);
+  const strictCors = createStrictCorsMiddleware<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+  function makeBackgroundScheduler(c: { executionCtx: { waitUntil(promise: Promise<unknown>): void } }) {
+    const pending: Promise<unknown>[] = [];
+    const schedule = (p: Promise<unknown>) => {
+      const safe = p.catch(() => {});
+      try {
+        c.executionCtx.waitUntil(safe);
+      } catch {
+        pending.push(safe);
+      }
+    };
+    const flush = async () => {
+      if (pending.length > 0) await Promise.all(pending);
+    };
+    return { schedule, flush };
+  }
+
+  // Global hardened response headers on ALL routes & statuses (200/400/401/403/404/429/500).
+  app.use("*", async (c, next) => {
+    const isRootDoc = (c.req.method === "GET" || c.req.method === "HEAD") && c.req.path === "/";
+    if (isRootDoc) {
+      c.set("cspNonce", createCspNonce());
+    }
+    await next();
+    const isDashboard = isRootDoc && c.res.status < 400;
+    applySecurityHeaders(c.res.headers, {
+      dashboardNonce: isDashboard ? c.get("cspNonce") : undefined,
+      isShare: c.req.path.startsWith("/c/"),
+    });
+  });
+
+  app.use("/api/*", strictCors);
+  app.use("/mcp", strictCors);
 
   app.get("/", (c) => {
-    return c.html(renderDashboardHtml(c.env.VAULT_NAME || "Open Agent Vault"));
+    const nonce = c.get("cspNonce") || createCspNonce();
+    c.set("cspNonce", nonce);
+    const html = applyNonceToHtml(
+      renderDashboardHtml(c.env.VAULT_NAME || "Open Agent Vault"),
+      nonce,
+    );
+    return c.html(html);
   });
 
   app.get("/api/health", (c) => {
@@ -94,13 +164,43 @@ export function createApp() {
 
   // Public revocable read-only share endpoint for any web/CLI AI (ChatGPT, Gemini, Claude, curl).
   app.get("/c/:token", async (c) => {
+    const blocked = await rateLimiter.checkBlocked(c.req.raw, "share");
+    if (blocked) {
+      return c.json(
+        { error: "Too many invalid share requests", retryAfterSeconds: blocked.retryAfterSeconds },
+        429,
+        { "Retry-After": String(blocked.retryAfterSeconds), "Cache-Control": "no-store" },
+      );
+    }
+
+    const bg = makeBackgroundScheduler(c);
     const token = c.req.param("token");
     if (!isValidShareToken(token)) {
+      const fail = await rateLimiter.recordFailure(c.req.raw, "share", c.env.VAULT_DB, bg.schedule);
+      await bg.flush();
+      if (fail.alreadyBlocked) {
+        return c.json(
+          { error: "Too many invalid share requests", retryAfterSeconds: fail.retryAfterSeconds },
+          429,
+          { "Retry-After": String(fail.retryAfterSeconds), "Cache-Control": "no-store" },
+        );
+      }
       return c.json({ error: "Not found" }, 404);
     }
     await ensureSchema(c.env.VAULT_DB);
     const ctx = await getSharedContextByToken(c.env as VaultEnv, token);
-    if (!ctx) return c.json({ error: "Not found" }, 404);
+    if (!ctx) {
+      const fail = await rateLimiter.recordFailure(c.req.raw, "share", c.env.VAULT_DB, bg.schedule);
+      await bg.flush();
+      if (fail.alreadyBlocked) {
+        return c.json(
+          { error: "Too many invalid share requests", retryAfterSeconds: fail.retryAfterSeconds },
+          429,
+          { "Retry-After": String(fail.retryAfterSeconds), "Cache-Control": "no-store" },
+        );
+      }
+      return c.json({ error: "Not found" }, 404);
+    }
 
     c.header("Cache-Control", "no-store");
     c.header("X-Robots-Tag", "noindex, nofollow");
@@ -124,11 +224,37 @@ export function createApp() {
         503,
       );
     }
+
+    // Pre-D1 rate-limit short-circuit (0 D1/R2 subrequests when locked).
+    const blocked = await rateLimiter.checkBlocked(c.req.raw, "auth");
+    if (blocked) {
+      return c.json(
+        { error: "Too many failed authentication attempts", retryAfterSeconds: blocked.retryAfterSeconds },
+        429,
+        { "Retry-After": String(blocked.retryAfterSeconds), "Cache-Control": "no-store" },
+      );
+    }
+
+    const bg = makeBackgroundScheduler(c);
+    const failAuth = async () => {
+      const fail = await rateLimiter.recordFailure(c.req.raw, "auth", c.env.VAULT_DB, bg.schedule);
+      await bg.flush();
+      if (fail.alreadyBlocked) {
+        return c.json(
+          { error: "Too many failed authentication attempts", retryAfterSeconds: fail.retryAfterSeconds },
+          429,
+          { "Retry-After": String(fail.retryAfterSeconds), "Cache-Control": "no-store" },
+        );
+      }
+      return c.json({ error: "Unauthorized" }, 401);
+    };
+
     const provided = extractBearerToken(c.req.header("Authorization"));
     if (!provided) {
-      return c.json({ error: "Unauthorized" }, 401);
+      return failAuth();
     }
     if (await timingSafeEqualStrings(provided, expected)) {
+      await rateLimiter.resetOnSuccess(c.req.raw, "auth");
       c.set("auth", { actor: "master", scopes: ["admin"] });
       await next();
       return;
@@ -137,12 +263,13 @@ export function createApp() {
       await ensureSchema(c.env.VAULT_DB);
       const principal = await authenticateScopedToken(c.env as VaultEnv, provided);
       if (principal) {
+        await rateLimiter.resetOnSuccess(c.req.raw, "auth");
         c.set("auth", principal);
         await next();
         return;
       }
     }
-    return c.json({ error: "Unauthorized" }, 401);
+    return failAuth();
   };
 
   function checkScope(
@@ -194,7 +321,7 @@ export function createApp() {
         if (denied) return denied;
       } else if (seg) {
         const mode = method === "GET" || path.endsWith("/pull") ? "read" : "write";
-        const denied = checkScope(c, `project:${decodeURIComponent(seg)}:${mode}`);
+        const denied = checkScope(c, `project:${safeDecodeURIComponent(seg)}:${mode}`);
         if (denied) return denied;
       }
     } else if (method === "GET" || path === "/api/sync/pull" || path === "/api/export/blobs") {
@@ -209,7 +336,38 @@ export function createApp() {
 
   app.get("/api/summary", async (c) => {
     const summary = await getVaultSummary(c.env as VaultEnv);
-    return c.json(summary);
+    const auth = c.get("auth");
+    return c.json({
+      ...summary,
+      principal: {
+        actor: auth.actor,
+        scopes: auth.scopes,
+        isAdmin: hasScope(auth.scopes, "admin"),
+      },
+    });
+  });
+
+  app.get("/api/insights", async (c) => {
+    const insights = await getVaultInsights(c.env as VaultEnv, c.get("auth"), {
+      days: c.req.query("days"),
+    });
+    return c.json(insights);
+  });
+
+  app.post("/api/telemetry", async (c) => {
+    const contentLength = c.req.header("Content-Length");
+    const declaredLen = contentLength ? Number(contentLength) : 0;
+    if (Number.isFinite(declaredLen) && declaredLen > 16_384) {
+      throw new VaultPayloadTooLargeError("Telemetry payload exceeds 16 KB limit");
+    }
+    const rawBody = await c.req.text();
+    const res = await ingestTelemetryEvents(
+      c.env as VaultEnv,
+      rawBody,
+      contentLength,
+      c.get("auth").actor,
+    );
+    return c.json(res);
   });
 
   app.get("/api/export/bundle", async (c) => {
@@ -245,7 +403,7 @@ export function createApp() {
 
   app.get("/api/items/:kind/:slug{.+}", async (c) => {
     const kind = c.req.param("kind");
-    const slug = decodeURIComponent(c.req.param("slug"));
+    const slug = safeDecodeURIComponent(c.req.param("slug"));
     if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
     const item = await getVaultItem(c.env as VaultEnv, kind, slug);
     if (!item) return c.json({ error: "Not found" }, 404);
@@ -254,7 +412,7 @@ export function createApp() {
 
   app.put("/api/items/:kind/:slug{.+}", async (c) => {
     const kind = c.req.param("kind");
-    const slug = decodeURIComponent(c.req.param("slug"));
+    const slug = safeDecodeURIComponent(c.req.param("slug"));
     if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
 
     const body = await c.req.json<{
@@ -294,7 +452,7 @@ export function createApp() {
 
   app.delete("/api/items/:kind/:slug{.+}", async (c) => {
     const kind = c.req.param("kind");
-    const slug = decodeURIComponent(c.req.param("slug"));
+    const slug = safeDecodeURIComponent(c.req.param("slug"));
     if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
     const deleted = await deleteVaultItem(c.env as VaultEnv, kind, slug, {
       actor: c.get("auth").actor,
@@ -529,8 +687,9 @@ export function createApp() {
       return c.json({ error: "files array is required" }, 400);
     }
 
+    const slug = c.req.param("slug");
     const result = await syncProjectFiles(c.env as VaultEnv, {
-      slug: c.req.param("slug"),
+      slug,
       name: body.name,
       description: body.description,
       rootPath: body.rootPath,
@@ -539,6 +698,11 @@ export function createApp() {
       allowSecrets: Boolean(body.allowSecrets),
       files: body.files,
       deletePaths: body.deletePaths,
+      audit: {
+        actor: c.get("auth").actor,
+        action: "project.sync",
+        resource: `project/${slug}`,
+      },
     });
     return c.json(result);
   });
@@ -609,8 +773,9 @@ export function createApp() {
       allowSecrets?: boolean;
     }>();
 
+    const slug = c.req.param("slug");
     const result = await upsertContext(c.env as VaultEnv, {
-      slug: c.req.param("slug"),
+      slug,
       title: body.title,
       summary: body.summary,
       content: body.content ?? "",
@@ -621,6 +786,11 @@ export function createApp() {
       expectedSha256: body.expectedSha256,
       force: Boolean(body.force),
       allowSecrets: Boolean(body.allowSecrets),
+      audit: {
+        actor: c.get("auth").actor,
+        action: "context.upsert",
+        resource: `context/${slug}`,
+      },
     });
     if (result.conflict) {
       return c.json(result, 409);
@@ -651,22 +821,62 @@ export function createApp() {
     return c.json({ deleted: true });
   });
 
-  // --- v2 Platform: Version History, Audit Logs, Scoped Tokens, Webhook Ingress ---
-  app.get("/api/versions/:kind/:slug{.+}", async (c) => {
+  // --- v2/v3 Platform: Version History (+ Snapshot Read), Audit Logs, Scoped Tokens, Webhook ---
+  app.get("/api/versions/:kind/*", async (c) => {
     const kind = c.req.param("kind");
-    const slug = decodeURIComponent(c.req.param("slug"));
     if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
-    const versions = await listItemVersions(c.env as VaultEnv, kind, slug);
-    return c.json({ versions });
+
+    const prefix = `/api/versions/${kind}/`;
+    const tail = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : "";
+    if (!tail) return c.json({ error: "Invalid slug" }, 400);
+
+    const segments = tail.split("/");
+    if (segments.some((s) => s.length === 0)) {
+      return c.json({ error: "Invalid version path" }, 400);
+    }
+
+    if (segments.length === 1) {
+      const slug = validateVersionSlug(segments[0]!);
+      const versions = await listItemVersions(c.env as VaultEnv, kind, slug);
+      return c.json({ versions });
+    }
+
+    const last = segments[segments.length - 1]!;
+    const headSegments = segments.slice(0, -1);
+
+    if (/^[1-9]\d{0,8}$/.test(last)) {
+      const slug = validateVersionSlug(headSegments.join("/"));
+      const version = Number(last);
+      const snap = await getVaultItemVersion(c.env as VaultEnv, kind, slug, version);
+      if (!snap) return c.json({ error: "Version not found" }, 404);
+      return c.json({ version: snap });
+    }
+
+    const looksLikeUnencodedPathSlug =
+      !/^[-+]?\d+(?:\.\d+)?$/.test(last) &&
+      last.includes(".") &&
+      !headSegments.some((s) => s.includes(".") || /%2f/i.test(s));
+    if (looksLikeUnencodedPathSlug) {
+      const slug = validateVersionSlug(tail);
+      const versions = await listItemVersions(c.env as VaultEnv, kind, slug);
+      return c.json({ versions });
+    }
+
+    return c.json({ error: "Invalid version (must be a positive integer)" }, 400);
   });
 
   app.post("/api/versions/:kind/*", async (c) => {
-    const match = /^\/api\/versions\/(skill|rule|knowledge)\/(.+)\/(\d+)\/revert$/.exec(c.req.path);
+    const match = /^\/api\/versions\/(skill|rule|knowledge)\/(.+)\/([1-9]\d{0,8})\/revert$/.exec(
+      c.req.path,
+    );
     if (!match) {
-      return c.json({ error: "Invalid revert path (expected /api/versions/:kind/:slug/:version/revert)" }, 400);
+      return c.json(
+        { error: "Invalid revert path (expected /api/versions/:kind/:slug/:version/revert)" },
+        400,
+      );
     }
     const kind = match[1] as VaultItemKind;
-    const slug = decodeURIComponent(match[2]!);
+    const slug = validateVersionSlug(match[2]!);
     const version = Number(match[3]);
     const reverted = await revertItemToVersion(
       c.env as VaultEnv,
@@ -726,7 +936,11 @@ export function createApp() {
 
   app.post("/mcp", async (c) => {
     const payload = await c.req.json();
-    const response = await handleMcpRequest(c.env as VaultEnv, payload, c.get("auth"));
+    const bg = makeBackgroundScheduler(c);
+    const response = await handleMcpRequest(c.env as VaultEnv, payload, c.get("auth"), {
+      waitUntil: bg.schedule,
+    });
+    await bg.flush();
     if (response === null) {
       return c.body(null, 202);
     }
@@ -734,14 +948,15 @@ export function createApp() {
   });
 
   app.onError((err, c) => {
-    if (err instanceof VaultInputError) {
-      return c.json({ error: err.message }, 400);
-    }
-    if (err instanceof VaultSecretError) {
-      return c.json({ error: err.message, secrets: err.secrets }, 422);
-    }
-    if (err instanceof VaultConflictError) {
-      return c.json(
+    let res: Response;
+    if (err instanceof VaultPayloadTooLargeError) {
+      res = c.json({ error: err.message }, 413);
+    } else if (err instanceof VaultInputError) {
+      res = c.json({ error: err.message }, 400);
+    } else if (err instanceof VaultSecretError) {
+      res = c.json({ error: err.message, secrets: err.secrets }, 422);
+    } else if (err instanceof VaultConflictError) {
+      res = c.json(
         {
           error: err.message,
           conflict: {
@@ -753,13 +968,15 @@ export function createApp() {
         },
         409,
       );
-    }
-    if (err instanceof VaultStorageError) {
+    } else if (err instanceof VaultStorageError) {
       console.error(JSON.stringify({ event: "storage_error", message: err.message }));
-      return c.json({ error: err.message }, 502);
+      res = c.json({ error: err.message }, 502);
+    } else {
+      console.error(JSON.stringify({ event: "unhandled_error", message: err.message }));
+      res = c.json({ error: "Internal server error" }, 500);
     }
-    console.error(JSON.stringify({ event: "unhandled_error", message: err.message }));
-    return c.json({ error: "Internal server error" }, 500);
+    applySecurityHeaders(res.headers, { isShare: c.req.path.startsWith("/c/") });
+    return res;
   });
 
   return app;

@@ -309,6 +309,7 @@ export async function syncProjectFiles(
     allowSecrets?: boolean;
     files: SyncProjectFileInput[];
     deletePaths?: string[];
+    audit?: AuditInput;
   },
 ): Promise<{
   project: ProjectMeta;
@@ -474,6 +475,22 @@ export async function syncProjectFiles(
        SET name = ?, description = ?, root_path = ?, tags = ?, file_count = ?, total_bytes = ?, source_device = ?, updated_at = ?
        WHERE slug = ?`,
     ).bind(name, description, rootPath, JSON.stringify(tags), estFileCount, estTotalBytes, device, now, slug),
+  );
+  if (input.audit) {
+    writeStmts.push(
+      buildAuditStatement(
+        env.VAULT_DB,
+        {
+          ...input.audit,
+          detail:
+            input.audit.detail ??
+            `uploaded=${toWrite.length},unchanged=${unchanged},deleted=${toDelete.length}`,
+        },
+        now,
+      ),
+    );
+  }
+  writeStmts.push(
     env.VAULT_DB.prepare(
       "SELECT COUNT(*) as file_count, COALESCE(SUM(size_bytes), 0) as total_bytes FROM project_files WHERE project_slug = ?",
     ).bind(slug),

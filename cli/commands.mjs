@@ -15,6 +15,7 @@ import {
   collectChangedBlobKeys,
   detectAvailableDrives,
   formatDriveList,
+  mirrorAssetsToLocalDrive,
   pullContextsFromDrive,
   pushToDrive,
   runWithConcurrency,
@@ -25,6 +26,7 @@ import {
   installDaemon,
   startVaultWatcher,
   uninstallDaemon,
+  validateAutoMirrorTarget,
 } from "./watch.mjs";
 import {
   appendTelemetryEvent,
@@ -32,7 +34,12 @@ import {
   classifyError,
   formatInsightsMarkdown,
   readTelemetryEvents,
+  uploadTelemetryBatch,
 } from "./telemetry.mjs";
+import { cmdMcp } from "./mcp-installer.mjs";
+import { cmdDoctor } from "./doctor.mjs";
+
+export { cmdMcp, cmdDoctor };
 
 export const HELP_TEXT = `Open Agent Vault CLI (oav)
 
@@ -41,8 +48,10 @@ Commands:
   oav status                                       Compare local skills/rules with cloud
   oav push [--force] [--allow-secrets] [--e2ee]    Upload changed local skills & rules
   oav pull [--force] [--no-backup] [--e2ee]        Restore cloud skills & rules locally
-  oav watch [--debounce 3000]                      Watch local rules/skills and auto-sync
-  oav daemon <install|uninstall|status>            Manage macOS LaunchAgent background sync
+  oav watch [--debounce 3000] [--auto-mirror all]  Watch local rules/skills (targeted fast-path)
+  oav daemon <install|uninstall|status> [--auto-mirror] Manage macOS LaunchAgent background sync
+  oav mcp <install|status|uninstall> --client <c>  One-click MCP setup (codex/claude/antigravity/cursor)
+  oav doctor [--json]                              7-point end-to-end health & security diagnostics
   oav rules <compile|sync> [masterPath] [--target] Compile & distribute master/AGENTS.md
   oav capture [--file <path>] [--slug <slug>]      Capture & redact local session transcript
   oav history <kind> <slug>                        List version snapshots of a vault item
@@ -68,7 +77,7 @@ Commands:
   oav drive list / remove <name>                   Manage configured cloud drives
   oav drive push [name] [--all] [--include-projects] Sync portable AI bundle to cloud drive(s)
   oav drive pull [name]                            Pull contexts from cloud drive into Vault
-  oav insights [--days 7] [--json] [--save-report] Analyze real CLI + cloud usage & friction`;
+  oav insights [--days 7] [--json] [--upload-telemetry] [--save-report] Real CLI + cloud insights & funnel`;
 
 export async function cmdStatus(ctx) {
   const cfg = ctx.loadConfig();
@@ -627,9 +636,99 @@ export async function cmdDrive(ctx, sub, rest, flags) {
   throw new Error("Usage: oav drive <detect|add|list|remove|push|pull> ...");
 }
 
+export function resolveAutoMirrorDrives(cfg, rawTarget) {
+  const configuredDrives = Array.isArray(cfg?.drives) ? cfg.drives : [];
+  if (configuredDrives.length === 0) return [];
+  const target = validateAutoMirrorTarget(rawTarget);
+  if (target) {
+    if (target === "all") return configuredDrives;
+    const match = configuredDrives.find((d) => d.name === target);
+    return match ? [match] : [];
+  }
+  if (Array.isArray(cfg?.autoMirrorDrives) && cfg.autoMirrorDrives.length > 0) {
+    const names = new Set(cfg.autoMirrorDrives);
+    return configuredDrives.filter((d) => names.has(d.name));
+  }
+  return [];
+}
+
+export async function runWatchSyncBatch(ctx, cfg, changedFiles, flags, autoMirrorTarget, opts = {}) {
+  console.log(`[watch] Detected ${changedFiles.length} change(s); syncing...`);
+  const t0 = performance.now();
+  const telemetryOpts = opts.telemetryOpts || {};
+  const mirrorFn = opts.mirrorFn || mirrorAssetsToLocalDrive;
+  let pushRes;
+
+  try {
+    pushRes = ctx.cmdPushTargeted
+      ? await ctx.cmdPushTargeted(changedFiles, flags)
+      : (await ctx.cmdPush(flags), { mode: "full", pushed: [] });
+
+    const mode = pushRes?.mode || "full";
+    appendTelemetryEvent(
+      {
+        cmd: "watch",
+        sub: "sync",
+        durationMs: performance.now() - t0,
+        ok: true,
+        mode,
+        proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+      },
+      telemetryOpts,
+    );
+  } catch (err) {
+    appendTelemetryEvent(
+      {
+        cmd: "watch",
+        sub: "sync",
+        durationMs: performance.now() - t0,
+        ok: false,
+        errorCategory: classifyError(err),
+        proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+      },
+      telemetryOpts,
+    );
+    console.error(`[watch] Sync error (will not overwrite conflicts): ${err.message}`);
+    return { ok: false, error: err };
+  }
+
+  // Incremental local drive auto-mirror (isolated per drive so I/O failures never taint cloud sync telemetry)
+  const pushedAssets = pushRes?.pushed || [];
+  if (pushedAssets.length > 0) {
+    const drives = resolveAutoMirrorDrives(cfg, autoMirrorTarget);
+    if (drives.length > 0 && Boolean(flags.e2ee || cfg.e2ee)) {
+      console.warn(
+        "[watch] Warning: --auto-mirror mirrors local on-disk plaintext files to local drive(s) while cloud items use E2EE.",
+      );
+    }
+    for (const drive of drives) {
+      if (drive.driver !== "local") {
+        console.warn(`[watch] Skipping --auto-mirror on non-local drive '${drive.name}' (${drive.driver}).`);
+        continue;
+      }
+      try {
+        const mr = mirrorFn(drive, pushedAssets, opts.homeDir);
+        if (mr.skipped) {
+          console.warn(`[watch] Skipped --auto-mirror on '${drive.name}': ${mr.reason}`);
+        } else if (mr.written > 0 || mr.blocked > 0) {
+          console.log(
+            `[watch] Auto-mirrored ${mr.written} asset(s) to local drive '${drive.name}'${mr.blocked ? ` (${mr.blocked} blocked)` : ""}.`,
+          );
+        }
+      } catch (mirrorErr) {
+        console.warn(
+          `[watch] Auto-mirror warning for drive '${drive.name}': ${mirrorErr instanceof Error ? mirrorErr.message : String(mirrorErr)}`,
+        );
+      }
+    }
+  }
+  return { ok: true, mode: pushRes?.mode || "full", pushed: pushedAssets };
+}
+
 export async function cmdWatch(ctx, flags) {
   const cfg = ctx.loadConfig();
   const debounceMs = flags.debounce ? Number(flags.debounce) : 3000;
+  const autoMirrorTarget = validateAutoMirrorTarget(flags["auto-mirror"]);
   const watchPaths = [
     ...(cfg.rules || ctx.DEFAULT_RULE_FILES).map((r) => r.targetPath),
     ...(cfg.skillRoots || ctx.DEFAULT_SKILL_ROOTS),
@@ -639,33 +738,14 @@ export async function cmdWatch(ctx, flags) {
   const watcher = startVaultWatcher(
     watchPaths,
     async (changedFiles) => {
-      console.log(`[watch] Detected ${changedFiles.length} change(s); syncing...`);
-      const t0 = performance.now();
-      try {
-        await ctx.cmdPush(flags);
-        appendTelemetryEvent({
-          cmd: "watch",
-          sub: "sync",
-          durationMs: performance.now() - t0,
-          ok: true,
-          proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
-        });
-      } catch (err) {
-        appendTelemetryEvent({
-          cmd: "watch",
-          sub: "sync",
-          durationMs: performance.now() - t0,
-          ok: false,
-          errorCategory: classifyError(err),
-          proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
-        });
-        console.error(`[watch] Sync error (will not overwrite conflicts): ${err.message}`);
-      }
+      await runWatchSyncBatch(ctx, cfg, changedFiles, flags, autoMirrorTarget);
     },
     { debounceMs },
   );
 
-  console.log(`Watching ${watcher.watchedPaths.length} path(s) (debounce=${debounceMs}ms). Press Ctrl+C to stop.`);
+  console.log(
+    `Watching ${watcher.watchedPaths.length} path(s) (debounce=${debounceMs}ms${autoMirrorTarget ? `, auto-mirror=${autoMirrorTarget}` : ""}). Press Ctrl+C to stop.`,
+  );
   const shutdown = () => {
     watcher.close();
     process.exit(0);
@@ -677,8 +757,11 @@ export async function cmdWatch(ctx, flags) {
 export async function cmdDaemon(sub, flags) {
   const debounceMs = flags.debounce ? Number(flags.debounce) : 3000;
   if (sub === "install") {
-    const res = installDaemon({ debounceMs });
-    console.log(`Installed LaunchAgent ${res.label} at ${res.plistPath} (loaded=${res.loaded}).`);
+    const autoMirror = validateAutoMirrorTarget(flags["auto-mirror"]);
+    const res = installDaemon({ debounceMs, autoMirror });
+    console.log(
+      `Installed LaunchAgent ${res.label} at ${res.plistPath} (loaded=${res.loaded}${autoMirror ? `, autoMirror=${autoMirror}` : ""}).`,
+    );
     return;
   }
   if (sub === "uninstall") {
@@ -697,7 +780,7 @@ export async function cmdDaemon(sub, flags) {
     console.log(`Daemon ${st.label}: ${st.installed ? "installed" : "not installed"}, ${runInfo}${errInfo} (${st.plistPath})`);
     return;
   }
-  throw new Error("Usage: oav daemon <install|uninstall|status> [--debounce 3000]");
+  throw new Error("Usage: oav daemon <install|uninstall|status> [--debounce 3000] [--auto-mirror <name|all>]");
 }
 
 export async function cmdRules(ctx, sub, rest, flags) {
@@ -848,7 +931,7 @@ export async function cmdToken(ctx, sub, rest, flags) {
 }
 
 export async function cmdInsights(ctx, flags) {
-  const days = flags.days ? Math.max(1, Math.min(365, Number(flags.days) || 7)) : 7;
+  const days = flags.days ? Math.max(1, Math.min(90, Number(flags.days) || 7)) : 7;
   const events = readTelemetryEvents({ days });
   let cfg = null;
   try {
@@ -857,40 +940,76 @@ export async function cmdInsights(ctx, flags) {
     cfg = null;
   }
 
+  let cloudInsights = null;
   let remoteStatus = null;
   let remoteError = "";
   let auditLogs = [];
   let localDrift = null;
+
   if (cfg && !flags["local-only"]) {
-    try {
-      const [statusRes, auditRes, itemsRes] = await Promise.all([
-        ctx.apiRequest(cfg, "/api/summary"),
-        ctx.apiRequest(cfg, "/api/audit?limit=100"),
-        ctx.apiRequest(cfg, "/api/items?limit=500&compact=1"),
-      ]);
-      remoteStatus = statusRes;
-      auditLogs = auditRes?.logs || [];
-      const local = ctx.discoverLocalAssets(cfg);
-      const remoteMap = new Map((itemsRes?.items || []).map((r) => [`${r.kind}:${r.slug}`, r.sha256]));
-      let synced = 0;
-      let dirty = 0;
-      let localOnly = 0;
-      for (const a of local) {
-        const remoteSha = remoteMap.get(`${a.kind}:${a.slug}`);
-        if (!remoteSha) localOnly += 1;
-        else if (remoteSha !== a.sha256) dirty += 1;
-        else synced += 1;
+    // Opt-in cloud telemetry upload ONLY when explicitly requested or configured
+    const shouldUpload =
+      Boolean(flags["upload-telemetry"]) ||
+      Boolean(flags["sync-telemetry"]) ||
+      cfg.telemetrySync === true ||
+      process.env.OAV_CLOUD_TELEMETRY === "1";
+    if (shouldUpload && process.env.OAV_TELEMETRY !== "0") {
+      try {
+        const state = ctx.loadSyncState ? ctx.loadSyncState() : {};
+        const up = await uploadTelemetryBatch(cfg, ctx.apiRequest, state);
+        if (!up.skipped && up.accepted > 0 && ctx.saveSyncState) {
+          ctx.saveSyncState(state);
+        }
+      } catch (err) {
+        console.warn(`[insights] Opt-in telemetry upload skipped: ${err instanceof Error ? err.message : String(err)}`);
       }
-      localDrift = { total: local.length, synced, dirty, localOnly };
+    }
+
+    try {
+      const local = ctx.discoverLocalAssets(cfg);
+      const reqs = [ctx.apiRequest(cfg, `/api/insights?days=${days}`)];
+      if (local.length > 0) {
+        reqs.push(ctx.apiRequest(cfg, "/api/items?limit=500&compact=1"));
+      }
+      const [insightsRes, itemsRes] = await Promise.all(reqs);
+      cloudInsights = insightsRes;
+      if (itemsRes) {
+        const remoteMap = new Map((itemsRes?.items || []).map((r) => [`${r.kind}:${r.slug}`, r.sha256]));
+        let synced = 0;
+        let dirty = 0;
+        let localOnly = 0;
+        for (const a of local) {
+          const remoteSha = remoteMap.get(`${a.kind}:${a.slug}`);
+          if (!remoteSha) localOnly += 1;
+          else if (remoteSha !== a.sha256) dirty += 1;
+          else synced += 1;
+        }
+        localDrift = { total: local.length, synced, dirty, localOnly };
+      }
     } catch (err) {
-      remoteStatus = null;
-      remoteError = err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/^404\b/.test(msg)) {
+        // Fallback for pre-v3 workers without GET /api/insights
+        try {
+          const [statusRes, auditRes] = await Promise.all([
+            ctx.apiRequest(cfg, "/api/summary"),
+            ctx.apiRequest(cfg, "/api/audit?limit=100"),
+          ]);
+          remoteStatus = statusRes;
+          auditLogs = auditRes?.logs || [];
+        } catch (fallbackErr) {
+          remoteError = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+        }
+      } else {
+        remoteError = msg;
+      }
     }
   }
 
   const daemon = getDaemonStatus();
   const report = buildInsightsData({
     events,
+    cloudInsights,
     remoteStatus,
     remoteError,
     auditLogs,
@@ -914,4 +1033,5 @@ export async function cmdInsights(ctx, flags) {
   } else {
     console.log(md);
   }
+  return report;
 }

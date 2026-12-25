@@ -12,9 +12,11 @@ import {
   cmdCapture,
   cmdContext,
   cmdDaemon,
+  cmdDoctor,
   cmdDrive,
   cmdHistory,
   cmdInsights,
+  cmdMcp,
   cmdMemory,
   cmdProject,
   cmdRevert,
@@ -28,7 +30,9 @@ import {
   appendTelemetryEvent,
   classifyError,
   detectSystemProxyUrl,
+  sanitizeTelemetryCommand,
 } from "./telemetry.mjs";
+import { resolveWatchTargets } from "./watch.mjs";
 import {
   decryptContent,
   encryptContent,
@@ -188,18 +192,26 @@ function chunkArray(items, size) {
   return chunks;
 }
 
-function loadSyncState() {
-  if (!fs.existsSync(STATE_PATH)) return {};
+function loadSyncState(statePath = STATE_PATH) {
+  if (!fs.existsSync(statePath)) return {};
   try {
-    const parsed = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
   }
 }
 
-function saveSyncState(state) {
-  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+function saveSyncState(state, statePath = STATE_PATH) {
+  const tmpPath = `${statePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    try { fs.chmodSync(tmpPath, 0o600); } catch { /* ignore on non-POSIX */ }
+    fs.renameSync(tmpPath, statePath);
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 function loadConfig() {
@@ -213,6 +225,11 @@ function loadConfig() {
 
 function saveConfig(cfg) {
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  try {
+    fs.chmodSync(CONFIG_PATH, 0o600);
+  } catch {
+    // ignore on non-POSIX platforms
+  }
 }
 
 function parseFlags(argv) {
@@ -253,6 +270,26 @@ export async function fetchWithRetry(url, options = {}, retryOpts = {}) {
       });
       if (!RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === maxRetries) {
         return res;
+      }
+      if (res.status === 429) {
+        // BASE-06 / SEC-CLI-09: Never amplify auth-lockout 429 or long Retry-After (> 5s)
+        const raRaw = res.headers?.get?.("retry-after");
+        const raSec = raRaw !== null && raRaw !== undefined && raRaw !== "" ? Number(raRaw) : NaN;
+        if (Number.isFinite(raSec) && raSec > 5) {
+          return res;
+        }
+        const peekText = await res.clone().text().catch(() => "");
+        if (/too many failed|invalid share|lockout/i.test(peekText)) {
+          return res;
+        }
+        try {
+          const peekJson = JSON.parse(peekText);
+          if (Number(peekJson?.retryAfterSeconds) > 5) {
+            return res;
+          }
+        } catch {
+          // non-JSON 429 body
+        }
       }
       await res.text().catch(() => {});
     } catch (err) {
@@ -384,7 +421,7 @@ async function cmdPush(flags) {
     return;
   }
 
-  const useE2ee = Boolean(flags.e2ee);
+  const useE2ee = Boolean(flags.e2ee || cfg.e2ee);
   const passphrase = useE2ee ? resolvePassphrase(flags) : "";
   const { items: remote } = await apiRequest(cfg, "/api/items?limit=500&compact=1");
   const remoteMap = new Map(remote.map((r) => [`${r.kind}:${r.slug}`, r.sha256]));
@@ -396,14 +433,19 @@ async function cmdPush(flags) {
     : local.filter((a) => remoteMap.get(`${a.kind}:${a.slug}`) !== a.sha256);
 
   if (changed.length === 0 && !flags.force) {
-    for (const a of local) state[`${a.kind}:${a.slug}`] = a.sha256;
+    state.__remoteSha = state.__remoteSha || {};
+    for (const a of local) {
+      const key = `${a.kind}:${a.slug}`;
+      state[key] = a.sha256;
+      if (remoteMap.has(key)) state.__remoteSha[key] = remoteMap.get(key);
+    }
     saveSyncState(state);
     console.log(`All ${local.length} assets are already up to date.`);
-    return;
+    return { pushed: [] };
   }
 
   const batch = flags.force ? local : changed;
-  const localShaMap = new Map(batch.map((a) => [`${a.kind}:${a.slug}`, a.sha256]));
+  const localAssetMap = new Map(batch.map((a) => [`${a.kind}:${a.slug}`, a]));
   const allResults = [];
   const allBlocked = [];
   const allConflicts = [];
@@ -438,10 +480,26 @@ async function cmdPush(flags) {
     if (res.conflicts?.length) allConflicts.push(...res.conflicts);
   }
 
+  state.__remoteSha = state.__remoteSha || {};
+  state.__e2ee = state.__e2ee || {};
+  const pushed = [];
   for (const r of allResults) {
     const key = `${r.kind}:${r.slug}`;
-    const sha = localShaMap.get(key);
-    if (sha) state[key] = sha;
+    const asset = localAssetMap.get(key);
+    if (asset) {
+      state[key] = asset.sha256;
+      state.__remoteSha[key] = r.sha256 || asset.sha256;
+      if (useE2ee) state.__e2ee[key] = true;
+      else delete state.__e2ee[key];
+      pushed.push({
+        kind: r.kind,
+        slug: r.slug,
+        content: asset.content,
+        version: r.version,
+        sha256: r.sha256 || asset.sha256,
+        unchanged: Boolean(r.unchanged),
+      });
+    }
   }
   saveSyncState(state);
 
@@ -462,6 +520,131 @@ async function cmdPush(flags) {
     }
     throw new Error(`409 Conflicts detected on ${allConflicts.length} file(s)`);
   }
+  return { pushed };
+}
+
+/**
+ * Targeted fast-path push for `oav watch`:
+ * - Maps changedFiles directly to affected assets (0 full-directory 61-file scan)
+ * - Short-circuits unchanged SHA-256 edits in < 50ms (0 network calls)
+ * - Sends 1 single POST /api/sync/push with force: false (0 GET /api/items RTT!)
+ * - Guards against silent plaintext downgrade over E2EE items
+ */
+export async function cmdPushTargeted(changedFiles, flags = {}, deps = {}) {
+  const cfg = deps.cfg || loadConfig();
+  const statePath = deps.statePath || STATE_PATH;
+  const state = deps.state || loadSyncState(statePath);
+  const homeDir = deps.homeDir || os.homedir();
+  const reqFn = deps.apiRequest || apiRequest;
+  const fullPushFn = deps.cmdPush || cmdPush;
+  const saveStateFn = deps.saveSyncState || ((s) => saveSyncState(s, statePath));
+
+  const fallbackFull = async (reason) => {
+    const res = await fullPushFn(flags);
+    return { mode: "full", reason, pushed: res?.pushed || [] };
+  };
+
+  if (flags.full || flags.force) {
+    return fallbackFull("forced_full");
+  }
+
+  const hasBaseline = Object.keys(state).some(
+    (k) => !k.startsWith("__") && k !== "telemetryCursor",
+  );
+  if (!hasBaseline) {
+    return fallbackFull("empty_state");
+  }
+
+  const resolved = resolveWatchTargets(changedFiles, cfg, homeDir);
+  if (resolved.fallback) {
+    return fallbackFull(resolved.reason);
+  }
+  if (resolved.targets.length === 0) {
+    return { mode: "noop", pushed: [], updated: 0 };
+  }
+
+  const dirty = [];
+  for (const t of resolved.targets) {
+    const content = fs.readFileSync(t.absPath, "utf8");
+    const plainSha = sha256(content);
+    const key = `${t.kind}:${t.slug}`;
+    if (state[key] === plainSha) continue;
+    dirty.push({ ...t, key, content, plainSha });
+  }
+
+  if (dirty.length === 0) {
+    return { mode: "noop", pushed: [], updated: 0 };
+  }
+
+  const useE2ee = Boolean(flags.e2ee || cfg.e2ee);
+  for (const d of dirty) {
+    if (!useE2ee && state.__e2ee?.[d.key] === true) {
+      throw new Error(
+        `Refusing to overwrite E2EE item ${d.kind}/${d.slug} with plaintext. Re-run with --e2ee or configure e2ee: true.`,
+      );
+    }
+    if (useE2ee && !state.__remoteSha?.[d.key]) {
+      return fallbackFull("missing_e2ee_remote_sha");
+    }
+  }
+
+  const passphrase = useE2ee ? resolvePassphrase(flags) : "";
+  const res = await reqFn(cfg, "/api/sync/push", {
+    method: "POST",
+    body: JSON.stringify({
+      device: cfg.device || os.hostname(),
+      allowSecrets: Boolean(flags["allow-secrets"]),
+      force: false,
+      items: dirty.map((d) => ({
+        kind: d.kind,
+        slug: d.slug,
+        title: d.title,
+        content: useE2ee ? encryptContent(d.content, passphrase) : d.content,
+        targetPath: d.targetPath,
+        expectedSha256: useE2ee ? (state.__remoteSha?.[d.key] ?? "") : (state[d.key] ?? ""),
+      })),
+    }),
+  });
+
+  const dirtyByKey = new Map(dirty.map((d) => [d.key, d]));
+  state.__remoteSha = state.__remoteSha || {};
+  state.__e2ee = state.__e2ee || {};
+  const pushed = [];
+
+  for (const r of res.results || []) {
+    const key = `${r.kind}:${r.slug}`;
+    const d = dirtyByKey.get(key);
+    if (!d) continue;
+    state[key] = d.plainSha;
+    state.__remoteSha[key] = r.sha256 || d.plainSha;
+    if (useE2ee) state.__e2ee[key] = true;
+    else delete state.__e2ee[key];
+    pushed.push({
+      kind: r.kind,
+      slug: r.slug,
+      content: d.content,
+      version: r.version,
+      sha256: r.sha256 || d.plainSha,
+      unchanged: Boolean(r.unchanged),
+    });
+  }
+  if (pushed.length > 0) {
+    saveStateFn(state);
+  }
+
+  if (res.blocked?.length) {
+    const summary = res.blocked
+      .map((b) => `${b.slug}: ${(b.secrets || []).map((s) => `${s.rule}@L${s.line}`).join(", ")}`)
+      .join("; ");
+    throw new Error(`422 Secret patterns detected in ${res.blocked.length} file(s): ${summary}`);
+  }
+  if (res.conflicts?.length) {
+    throw new Error(`409 Conflicts detected on ${res.conflicts.length} file(s)`);
+  }
+
+  const updated = pushed.filter((p) => !p.unchanged).length;
+  console.log(`[watch:fast] Pushed ${updated} updated, ${pushed.length - updated} unchanged.`);
+  return { mode: "fast", pushed, updated };
 }
 
 async function cmdPull(flags) {
@@ -533,7 +716,13 @@ async function cmdPull(flags) {
       fs.mkdirSync(path.dirname(entry.abs), { recursive: true });
     }
     fs.writeFileSync(entry.abs, outputContent, "utf8");
-    state[entry.key] = isEncryptedEnvelope(item.content) ? sha256(outputContent) : entry.meta.sha256;
+    const wasEncrypted = isEncryptedEnvelope(item.content);
+    state[entry.key] = wasEncrypted ? sha256(outputContent) : entry.meta.sha256;
+    state.__remoteSha = state.__remoteSha || {};
+    state.__remoteSha[entry.key] = entry.meta.sha256;
+    state.__e2ee = state.__e2ee || {};
+    if (wasEncrypted) state.__e2ee[entry.key] = true;
+    else delete state.__e2ee[entry.key];
     written += 1;
     console.log(`  [pulled] ${entry.meta.kind}/${entry.meta.slug} -> ${entry.meta.targetPath}`);
   }
@@ -550,6 +739,8 @@ const cliCtx = {
   apiTextRequest,
   loadConfig,
   saveConfig,
+  loadSyncState,
+  saveSyncState,
   expandHome,
   sha256,
   chunkArray,
@@ -557,6 +748,7 @@ const cliCtx = {
   scanLocalProject,
   discoverLocalAssets,
   cmdPush,
+  cmdPushTargeted,
   DEFAULT_RULE_FILES,
   DEFAULT_SKILL_ROOTS,
   PUSH_CHUNK_SIZE,
@@ -570,6 +762,9 @@ export function isLocalOnlyCommand(argv) {
   if (cmd === "daemon") return true;
   if (cmd === "rules" && (!sub || sub === "compile" || sub === "sync")) return true;
   if (cmd === "drive" && (!sub || sub === "list" || sub === "detect" || sub === "add" || sub === "remove")) {
+    return true;
+  }
+  if (cmd === "mcp" && (!sub || sub === "status" || sub === "uninstall" || (sub === "install" && Boolean(flags["dry-run"])))) {
     return true;
   }
   if (cmd === "insights" && Boolean(flags["local-only"])) return true;
@@ -629,6 +824,8 @@ async function dispatchCommand(cmd, sub, rest, flags) {
     case "context": return cmdContext(cliCtx, sub || "list", rest, flags);
     case "drive": return cmdDrive(cliCtx, sub || "list", rest, flags);
     case "insights": return cmdInsights(cliCtx, flags);
+    case "mcp": return cmdMcp(cliCtx, sub || "status", rest, flags);
+    case "doctor": return cmdDoctor(cliCtx, flags);
     default:
       console.log(HELP_TEXT);
       return null;
@@ -647,12 +844,13 @@ async function main() {
   runHttpRetries = 0;
   const startedAt = performance.now();
   const proxyActive = process.env.NODE_USE_ENV_PROXY === "1";
+  const safeTelemetry = sanitizeTelemetryCommand(cmd, sub && !sub.startsWith("-") ? sub : undefined);
   try {
     await dispatchCommand(cmd, sub, rest, flags);
     if (cmd !== "watch") {
       appendTelemetryEvent({
-        cmd,
-        sub: sub && !sub.startsWith("-") ? sub : undefined,
+        cmd: safeTelemetry.cmd,
+        sub: safeTelemetry.sub,
         durationMs: performance.now() - startedAt,
         ok: true,
         httpRetries: runHttpRetries,
@@ -661,8 +859,8 @@ async function main() {
     }
   } catch (err) {
     appendTelemetryEvent({
-      cmd,
-      sub: sub && !sub.startsWith("-") ? sub : undefined,
+      cmd: safeTelemetry.cmd,
+      sub: safeTelemetry.sub,
       durationMs: performance.now() - startedAt,
       ok: false,
       errorCategory: classifyError(err),

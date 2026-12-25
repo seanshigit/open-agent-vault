@@ -353,7 +353,11 @@ export async function upsertContext(
   if (input.audit) {
     await env.VAULT_DB.batch([
       writeStmt,
-      buildAuditStatement(env.VAULT_DB, input.audit, now),
+      buildAuditStatement(
+        env.VAULT_DB,
+        { ...input.audit, detail: input.audit.detail ?? `v${version}` },
+        now,
+      ),
     ]);
   } else {
     await writeStmt.run();

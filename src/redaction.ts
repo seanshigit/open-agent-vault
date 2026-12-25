@@ -28,6 +28,7 @@ export function assertNoSecrets(
 
 const SECRET_RULES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
   { name: "Private Key Block", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { name: "Open Agent Vault Token", pattern: /\boav_[A-Za-z0-9_-]{24,}\b/ },
   { name: "OpenAI / Stripe Key", pattern: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/ },
   { name: "Anthropic API Key", pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
   { name: "GitHub Token", pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },

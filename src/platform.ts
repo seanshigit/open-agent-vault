@@ -22,6 +22,13 @@ export interface VaultVersionRecord {
   createdAt: string;
 }
 
+export interface VaultVersionWithContent extends VaultVersionRecord {
+  kind: VaultItemKind;
+  slug: string;
+  encrypted: boolean;
+  content: string;
+}
+
 export interface AuditLogRecord {
   id: string;
   actor: string;
@@ -282,6 +289,55 @@ export async function listItemVersions(
   }));
 }
 
+export async function getVaultItemVersion(
+  env: VaultEnv,
+  kind: VaultItemKind,
+  slug: string,
+  version: number,
+): Promise<VaultVersionWithContent | null> {
+  const cleanSlug = normalizeSlug(slug);
+  if (!cleanSlug || cleanSlug.length > 256) {
+    throw new VaultInputError("Invalid slug");
+  }
+  if (!Number.isSafeInteger(version) || version < 1 || version > 999_999_999) {
+    throw new VaultInputError("Invalid version (must be a positive integer)");
+  }
+  const row = await env.VAULT_DB.prepare(
+    "SELECT * FROM vault_versions WHERE kind = ? AND slug = ? AND version = ?",
+  )
+    .bind(kind, cleanSlug, version)
+    .first<VersionRow>();
+  if (!row) return null;
+
+  if (
+    !row.r2_key.startsWith("versions/") ||
+    row.r2_key.includes("..") ||
+    row.r2_key.includes("\0")
+  ) {
+    throw new VaultStorageError(
+      `Invalid version blob key for ${kind}/${cleanSlug} v${version}`,
+    );
+  }
+  const obj = await env.VAULT_BUCKET.get(row.r2_key);
+  if (!obj) {
+    throw new VaultStorageError(
+      `Missing version blob in R2 for ${kind}/${cleanSlug} v${version} (${row.r2_key})`,
+    );
+  }
+  const content = await obj.text();
+  return {
+    kind: row.kind,
+    slug: row.slug,
+    version: Number(row.version),
+    sha256: row.sha256,
+    sizeBytes: Number(row.size_bytes ?? 0),
+    sourceDevice: row.source_device,
+    createdAt: row.created_at,
+    encrypted: content.startsWith("oav-e2ee-v1:"),
+    content,
+  };
+}
+
 export async function revertItemToVersion(
   env: VaultEnv,
   kind: VaultItemKind,
@@ -297,6 +353,15 @@ export async function revertItemToVersion(
     .first<VersionRow>();
   if (!row) return null;
 
+  if (
+    !row.r2_key.startsWith("versions/") ||
+    row.r2_key.includes("..") ||
+    row.r2_key.includes("\0")
+  ) {
+    throw new VaultStorageError(
+      `Invalid version blob key for ${kind}/${cleanSlug} v${version}`,
+    );
+  }
   const obj = await env.VAULT_BUCKET.get(row.r2_key);
   if (!obj) {
     throw new VaultStorageError(

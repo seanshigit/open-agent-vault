@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,82 @@ import path from "node:path";
 export const TELEMETRY_FILENAME = ".open-agent-vault-telemetry.jsonl";
 const MAX_TELEMETRY_LINES = 2000;
 const TRIM_THRESHOLD_LINES = 2400;
+const MAX_UPLOAD_EVENTS_PER_BATCH = 50;
+const MAX_UPLOAD_BYTES_PER_BATCH = 15_000;
+
+/**
+ * Static command/subcommand allowlist preventing positional slugs, paths, or
+ * arbitrary arguments (e.g. `oav history skill codex/AGENTS.md`) from ever entering telemetry.
+ */
+export const SAFE_SUBCOMMANDS = {
+  init: [],
+  status: [],
+  push: [],
+  pull: [],
+  watch: ["sync"],
+  daemon: ["install", "uninstall", "status"],
+  rules: ["compile", "sync"],
+  capture: [],
+  history: [],
+  revert: [],
+  audit: [],
+  token: ["create", "list", "revoke"],
+  memory: ["list", "add", "delete"],
+  task: ["list", "log", "add", "delete"],
+  project: ["list", "push", "pull", "search", "delete", "get"],
+  context: ["list", "save", "get", "share", "unshare", "delete", "export"],
+  drive: ["detect", "add", "list", "remove", "push", "pull"],
+  insights: [],
+  mcp: ["install", "status", "uninstall"],
+  doctor: [],
+};
+
+const VALID_MODES = new Set(["fast", "full", "noop"]);
+const VALID_ERROR_CATEGORIES = new Set([
+  "timeout",
+  "http_401",
+  "http_403",
+  "http_404",
+  "http_409_conflict",
+  "http_422_secret",
+  "http_429_rate_limit",
+  "http_5xx",
+  "network",
+  "config",
+  "usage",
+  "other",
+]);
+
+export function sanitizeTelemetryCommand(rawCmd, rawSub) {
+  const cmdKey = typeof rawCmd === "string" ? rawCmd.trim().toLowerCase() : "";
+  if (!(cmdKey in SAFE_SUBCOMMANDS)) {
+    return { cmd: "unknown", sub: undefined };
+  }
+  const allowedSubs = SAFE_SUBCOMMANDS[cmdKey];
+  const subKey = typeof rawSub === "string" ? rawSub.trim().toLowerCase() : "";
+  return {
+    cmd: cmdKey,
+    sub: subKey && allowedSubs.includes(subKey) ? subKey : undefined,
+  };
+}
+
+export function normalizeTelemetryMode(rawMode) {
+  if (rawMode === "targeted") return "fast";
+  if (typeof rawMode === "string" && VALID_MODES.has(rawMode)) return rawMode;
+  return undefined;
+}
+
+export function computeClientHash(
+  hostname = os.hostname(),
+  platform = os.platform(),
+  arch = os.arch(),
+) {
+  return crypto
+    .createHash("sha256")
+    .update(`oav-client-v1:${hostname}:${platform}:${arch}`)
+    .digest("hex")
+    .slice(0, 12);
+}
 
 export function getTelemetryPath(homeDir = os.homedir()) {
   return path.join(homeDir, TELEMETRY_FILENAME);
@@ -66,7 +143,7 @@ export function classifyError(err) {
   if (/^404\b|not found/i.test(msg)) return "http_404";
   if (/^409\b|conflict/i.test(msg)) return "http_409_conflict";
   if (/^422\b|secret patterns/i.test(msg)) return "http_422_secret";
-  if (/^429\b|rate limit/i.test(msg)) return "http_429_rate_limit";
+  if (/^429\b|rate limit|too many failed/i.test(msg)) return "http_429_rate_limit";
   if (/^5\d\d\b|service unavailable|bad gateway/i.test(msg)) return "http_5xx";
   if (/ECONNREFUSED|ENOTFOUND|ECONNRESET|fetch failed|network/i.test(msg)) return "network";
   if (/Missing config/i.test(msg)) return "config";
@@ -76,7 +153,7 @@ export function classifyError(err) {
 
 /**
  * Appends a single privacy-safe operational event to ~/.open-agent-vault-telemetry.jsonl.
- * Never logs content, slugs, file paths, tokens, or raw error messages.
+ * Enforces SAFE_SUBCOMMANDS allowlist and never logs content, slugs, paths, tokens, or error messages.
  */
 export function appendTelemetryEvent(event, opts = {}) {
   const env = opts.env || process.env;
@@ -85,15 +162,34 @@ export function appendTelemetryEvent(event, opts = {}) {
   const maxLines = opts.maxLines ?? MAX_TELEMETRY_LINES;
   const trimThreshold = opts.trimThreshold ?? TRIM_THRESHOLD_LINES;
 
+  const { cmd, sub } = sanitizeTelemetryCommand(event.cmd, event.sub);
+  const mode = normalizeTelemetryMode(event.mode);
+  const ok = Boolean(event.ok);
+  const errCat =
+    !ok && typeof event.errorCategory === "string" && VALID_ERROR_CATEGORIES.has(event.errorCategory)
+      ? event.errorCategory
+      : undefined;
+  const clientHash =
+    typeof event.clientHash === "string" && /^[a-f0-9]{8,16}$/.test(event.clientHash)
+      ? event.clientHash
+      : computeClientHash();
+  const eventId =
+    typeof event.eventId === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(event.eventId)
+      ? event.eventId
+      : crypto.randomBytes(8).toString("hex");
+
   const entry = {
+    eventId,
     ts: event.ts || new Date().toISOString(),
-    cmd: String(event.cmd || "unknown"),
-    ...(event.sub ? { sub: String(event.sub) } : {}),
-    durationMs: Math.max(0, Math.round(Number(event.durationMs) || 0)),
-    ok: Boolean(event.ok),
-    ...(event.errorCategory ? { errorCategory: String(event.errorCategory) } : {}),
-    ...(event.httpRetries ? { httpRetries: Number(event.httpRetries) } : {}),
+    cmd,
+    ...(sub ? { sub } : {}),
+    durationMs: Math.min(3_600_000, Math.max(0, Math.round(Number(event.durationMs) || 0))),
+    ok,
+    ...(errCat ? { errorCategory: errCat } : {}),
+    ...(event.httpRetries ? { httpRetries: Math.min(20, Math.max(0, Math.trunc(Number(event.httpRetries)))) } : {}),
     ...(event.proxyActive ? { proxyActive: true } : {}),
+    ...(mode ? { mode } : {}),
+    clientHash,
   };
 
   try {
@@ -102,7 +198,7 @@ export function appendTelemetryEvent(event, opts = {}) {
       opts.trimBytes ??
       (opts.trimThreshold !== undefined
         ? Math.max(256, trimThreshold * 60)
-        : trimThreshold * 110);
+        : trimThreshold * 130);
     if (fs.statSync(filePath).size > trimBytes) {
       const raw = fs.readFileSync(filePath, "utf8");
       const lines = raw.split("\n").filter(Boolean);
@@ -142,17 +238,137 @@ export function readTelemetryEvents(opts = {}) {
   return events;
 }
 
+/**
+ * Opt-in incremental upload of local privacy-safe telemetry JSONL lines to POST /api/telemetry.
+ * Chunks strictly <= 50 events and <= 15 KB per request and advances state.telemetryCursor.
+ */
+export async function uploadTelemetryBatch(cfg, apiRequest, state = {}, opts = {}) {
+  const env = opts.env || process.env;
+  if (env.OAV_TELEMETRY === "0") {
+    return { skipped: true, accepted: 0, inserted: 0, deduplicated: 0, droppedExpired: 0 };
+  }
+  const homeDir = opts.homeDir || os.homedir();
+  const nowMs = opts.nowMs ?? Date.now();
+  const rawEvents = readTelemetryEvents({ homeDir, days: 90, nowMs });
+  const cursorTs = state.telemetryCursor?.lastTs || "";
+  const cursorId = state.telemetryCursor?.lastEventId || "";
+  const defaultHash = computeClientHash();
+
+  const pending = [];
+  for (const raw of rawEvents) {
+    const tsMs = Date.parse(raw.ts);
+    if (!Number.isFinite(tsMs)) continue;
+    const normTs = new Date(tsMs).toISOString();
+    const { cmd, sub } = sanitizeTelemetryCommand(raw.cmd, raw.sub);
+    const ok = Boolean(raw.ok);
+    const durationMs = Math.min(3_600_000, Math.max(0, Math.round(Number(raw.durationMs) || 0)));
+    const errorCategory =
+      !ok && typeof raw.errorCategory === "string" && VALID_ERROR_CATEGORIES.has(raw.errorCategory)
+        ? raw.errorCategory
+        : "";
+    const httpRetries = Math.min(20, Math.max(0, Math.trunc(Number(raw.httpRetries) || 0)));
+    const proxyActive = Boolean(raw.proxyActive);
+    const mode = normalizeTelemetryMode(raw.mode) || "";
+    const clientHash =
+      typeof raw.clientHash === "string" && /^[a-f0-9]{8,16}$/.test(raw.clientHash)
+        ? raw.clientHash
+        : defaultHash;
+    const eventId =
+      typeof raw.eventId === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(raw.eventId)
+        ? raw.eventId
+        : crypto
+            .createHash("sha256")
+            .update(`${clientHash}|${normTs}|${cmd}|${sub || ""}|${durationMs}|${ok ? 1 : 0}|${errorCategory}|${httpRetries}|${mode}`)
+            .digest("hex")
+            .slice(0, 24);
+
+    if (cursorTs && (normTs < cursorTs || (normTs === cursorTs && eventId === cursorId))) {
+      continue;
+    }
+
+    pending.push({
+      eventId,
+      ts: normTs,
+      cmd,
+      ...(sub ? { sub } : {}),
+      durationMs,
+      ok,
+      ...(errorCategory ? { errorCategory } : {}),
+      ...(httpRetries ? { httpRetries } : {}),
+      ...(proxyActive ? { proxyActive } : {}),
+      ...(mode ? { mode } : {}),
+      clientHash,
+    });
+  }
+
+  if (pending.length === 0) {
+    return { skipped: false, accepted: 0, inserted: 0, deduplicated: 0, droppedExpired: 0 };
+  }
+
+  const batches = [];
+  let currentBatch = [];
+  let currentBytes = 16; // {"events":[]}
+  for (const ev of pending) {
+    const evBytes = Buffer.byteLength(JSON.stringify(ev), "utf8") + 1;
+    if (
+      currentBatch.length >= MAX_UPLOAD_EVENTS_PER_BATCH ||
+      (currentBatch.length > 0 && currentBytes + evBytes > MAX_UPLOAD_BYTES_PER_BATCH)
+    ) {
+      batches.push(currentBatch);
+      currentBatch = [];
+      currentBytes = 16;
+    }
+    currentBatch.push(ev);
+    currentBytes += evBytes;
+  }
+  if (currentBatch.length > 0) batches.push(currentBatch);
+
+  let accepted = 0;
+  let inserted = 0;
+  let deduplicated = 0;
+  let droppedExpired = 0;
+  let lastUploaded = null;
+
+  for (const batch of batches) {
+    const res = await apiRequest(cfg, "/api/telemetry", {
+      method: "POST",
+      body: JSON.stringify({ events: batch }),
+    });
+    accepted += Number(res.accepted || 0);
+    inserted += Number(res.inserted || 0);
+    deduplicated += Number(res.deduplicated || 0);
+    droppedExpired += Number(res.droppedExpired || 0);
+    lastUploaded = batch[batch.length - 1];
+  }
+
+  if (lastUploaded) {
+    state.telemetryCursor = { lastTs: lastUploaded.ts, lastEventId: lastUploaded.eventId };
+  }
+  return { skipped: false, accepted, inserted, deduplicated, droppedExpired };
+}
+
 function percentile(sorted, p) {
   if (sorted.length === 0) return 0;
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
   return sorted[idx];
 }
 
+function formatTrendBadge(trend) {
+  if (!trend) return "—";
+  if (trend.direction === "new") return "New";
+  if (trend.direction === "flat" && trend.previous === 0) return "—";
+  if (trend.direction === "flat") return "0%";
+  if (trend.direction === "up") return `+${trend.deltaPct}%`;
+  return `${trend.deltaPct}%`;
+}
+
 /**
- * Aggregates local CLI telemetry + live cloud Vault usage into ranked friction & iteration signals.
+ * Aggregates local CLI telemetry + live cloud Vault insights (v3 GET /api/insights or legacy v2)
+ * into ranked friction & iteration signals.
  */
 export function buildInsightsData({
   events = [],
+  cloudInsights = null,
   remoteStatus = null,
   remoteError = "",
   auditLogs = [],
@@ -164,103 +380,166 @@ export function buildInsightsData({
   days = 7,
   generatedAt = new Date().toISOString(),
 } = {}) {
-  const totalRuns = events.length;
-  const okRuns = events.filter((e) => e.ok).length;
-  const failedRuns = totalRuns - okRuns;
-  const successRate = totalRuns > 0 ? Number(((okRuns / totalRuns) * 100).toFixed(1)) : 100;
-  const totalRetries = events.reduce((acc, e) => acc + (Number(e.httpRetries) || 0), 0);
+  const useCloudTelemetry = Boolean(cloudInsights?.telemetry?.hasData);
+  const telemetrySource = useCloudTelemetry ? "cloud" : "local";
 
-  const byCommandMap = new Map();
-  const errorCounts = {};
-  for (const e of events) {
-    const key = e.sub ? `${e.cmd} ${e.sub}` : e.cmd;
-    if (!byCommandMap.has(key)) {
-      byCommandMap.set(key, { command: key, runs: 0, ok: 0, failed: 0, durations: [] });
+  let totalRuns;
+  let okRuns;
+  let failedRuns;
+  let successRate;
+  let totalRetries;
+  let watchSyncFastPathRate = null;
+  let commands;
+  let errorCounts;
+
+  if (useCloudTelemetry) {
+    const ct = cloudInsights.telemetry;
+    totalRuns = ct.totalRuns;
+    okRuns = ct.okRuns;
+    failedRuns = ct.failedRuns;
+    successRate = ct.successRate;
+    totalRetries = ct.totalRetries;
+    watchSyncFastPathRate = ct.watchSyncFastPathRate ?? null;
+    commands = ct.commands || [];
+    errorCounts = ct.errorCounts || {};
+  } else {
+    totalRuns = events.length;
+    okRuns = events.filter((e) => e.ok).length;
+    failedRuns = totalRuns - okRuns;
+    successRate = totalRuns > 0 ? Number(((okRuns / totalRuns) * 100).toFixed(1)) : 100;
+    totalRetries = events.reduce((acc, e) => acc + (Number(e.httpRetries) || 0), 0);
+
+    const byCommandMap = new Map();
+    errorCounts = {};
+    let wsFastNoop = 0;
+    let wsTagged = 0;
+    for (const e of events) {
+      const key = e.sub ? `${e.cmd} ${e.sub}` : e.cmd;
+      if (!byCommandMap.has(key)) {
+        byCommandMap.set(key, { command: key, runs: 0, ok: 0, failed: 0, durations: [] });
+      }
+      const row = byCommandMap.get(key);
+      row.runs += 1;
+      if (e.ok) row.ok += 1;
+      else row.failed += 1;
+      row.durations.push(Number(e.durationMs) || 0);
+      if (!e.ok && e.errorCategory) {
+        errorCounts[e.errorCategory] = (errorCounts[e.errorCategory] || 0) + 1;
+      }
+      if (key === "watch sync") {
+        const m = normalizeTelemetryMode(e.mode);
+        if (m) {
+          wsTagged += 1;
+          if (m === "fast" || m === "noop") wsFastNoop += 1;
+        }
+      }
     }
-    const row = byCommandMap.get(key);
-    row.runs += 1;
-    if (e.ok) row.ok += 1;
-    else row.failed += 1;
-    row.durations.push(Number(e.durationMs) || 0);
-    if (!e.ok && e.errorCategory) {
-      errorCounts[e.errorCategory] = (errorCounts[e.errorCategory] || 0) + 1;
+    if (wsTagged > 0) {
+      watchSyncFastPathRate = Number(((wsFastNoop / wsTagged) * 100).toFixed(1));
     }
+
+    commands = Array.from(byCommandMap.values())
+      .map((r) => {
+        const sorted = [...r.durations].sort((a, b) => a - b);
+        return {
+          command: r.command,
+          runs: r.runs,
+          ok: r.ok,
+          failed: r.failed,
+          p50Ms: percentile(sorted, 50),
+          p95Ms: percentile(sorted, 95),
+        };
+      })
+      .sort((a, b) => b.runs - a.runs || b.p95Ms - a.p95Ms || a.command.localeCompare(b.command));
   }
-
-  const commands = Array.from(byCommandMap.values())
-    .map((r) => {
-      const sorted = [...r.durations].sort((a, b) => a - b);
-      return {
-        command: r.command,
-        runs: r.runs,
-        ok: r.ok,
-        failed: r.failed,
-        p50Ms: percentile(sorted, 50),
-        p95Ms: percentile(sorted, 95),
-      };
-    })
-    .sort((a, b) => b.runs - a.runs);
 
   const actors = {};
   const actions = {};
-  for (const l of auditLogs || []) {
-    const actor = l.actor || "unknown";
-    const action = l.action || "unknown";
-    actors[actor] = (actors[actor] || 0) + 1;
-    actions[action] = (actions[action] || 0) + 1;
+  if (cloudInsights) {
+    for (const a of cloudInsights.topActors || []) actors[a.actor] = a.count;
+    for (const a of cloudInsights.topActions || []) actions[a.action] = a.count;
+  } else {
+    for (const l of auditLogs || []) {
+      const actor = l.actor || "unknown";
+      const action = l.action || "unknown";
+      actors[actor] = (actors[actor] || 0) + 1;
+      actions[action] = (actions[action] || 0) + 1;
+    }
   }
 
-  const frictions = [];
+  const frictionMap = new Map();
+  const sevRank = { high: 0, medium: 1, low: 2 };
+  const addFriction = (f) => {
+    const prev = frictionMap.get(f.code);
+    if (!prev || sevRank[f.severity] < sevRank[prev.severity]) {
+      frictionMap.set(f.code, f);
+    }
+  };
+
+  if (cloudInsights?.frictions) {
+    for (const f of cloudInsights.frictions) addFriction(f);
+  }
 
   if (totalRuns >= 3 && (failedRuns >= 3 || failedRuns / totalRuns >= 0.15)) {
-    frictions.push({
+    addFriction({
       severity: "high",
       code: "HIGH_FAILURE_RATE",
       evidence: `${failedRuns}/${totalRuns} CLI runs failed (${(100 - successRate).toFixed(1)}% failure rate).`,
-      recommendation: "Inspect top error categories below and turn the highest-frequency failure into a regression test + fix.",
+      recommendation: "Run `oav doctor` to diagnose connectivity, auth scope, or configuration errors.",
     });
   }
 
   const netErrs = (errorCounts.timeout || 0) + (errorCounts.network || 0);
   if (netErrs > 0 || totalRetries >= 3) {
-    frictions.push({
+    addFriction({
       severity: "high",
       code: "NETWORK_OR_PROXY_FRICTION",
       evidence: `${netErrs} timeout/network error(s) and ${totalRetries} HTTP retry(s) in the last ${days}d.`,
-      recommendation: "Verify macOS system proxy auto-detection or bind a custom Cloudflare domain to bypass *.workers.dev latency/blocking.",
+      recommendation: "Verify macOS system proxy auto-detection via `oav doctor` or bind a custom Cloudflare domain.",
+    });
+  }
+
+  if ((errorCounts.http_429_rate_limit || 0) >= 3) {
+    addFriction({
+      severity: "high",
+      code: "AUTH_RATE_LIMIT_SPIKE",
+      evidence: `${errorCounts.http_429_rate_limit} rate-limit lockout/429 event(s) detected in the last ${days}d.`,
+      recommendation: "Verify active CLI/daemon tokens (`oav doctor`) and inspect `/api/audit`.",
     });
   }
 
   if ((errorCounts.http_422_secret || 0) > 0) {
-    frictions.push({
+    addFriction({
       severity: "medium",
       code: "SECRET_GUARD_FRICTION",
       evidence: `${errorCounts.http_422_secret} push/save blocked by secret scanner (HTTP 422).`,
-      recommendation: "Audit whether hits are real credentials or false positives (add targeted allowlist/redaction ergonomics if false positive).",
+      recommendation: "Remove raw tokens/keys or enable E2EE (`oav push --e2ee`).",
     });
   }
 
   if ((errorCounts.http_409_conflict || 0) > 0) {
-    frictions.push({
+    addFriction({
       severity: "medium",
       code: "SYNC_CONFLICT_FRICTION",
       evidence: `${errorCounts.http_409_conflict} optimistic-concurrency conflict(s) (HTTP 409).`,
-      recommendation: "Enable `oav daemon install` or add auto-pull-merge workflow before editing shared rules/skills across machines.",
+      recommendation: "Run `oav pull` before pushing or install `oav daemon install`.",
     });
   }
 
-  const slowCmds = commands.filter((c) => c.p95Ms >= 2000);
+  const slowCmds = commands
+    .filter((c) => c.p95Ms >= 2000)
+    .sort((a, b) => b.p95Ms - a.p95Ms || a.command.localeCompare(b.command));
   if (slowCmds.length > 0) {
-    frictions.push({
+    addFriction({
       severity: "medium",
       code: "SLOW_HOTPATH",
       evidence: slowCmds.map((c) => `${c.command} (p95=${c.p95Ms}ms)`).join(", "),
-      recommendation: "Profile the slow command path with the frozen benchmark harness and eliminate serial HTTP/D1/R2 round-trips.",
+      recommendation: "Use v3 targeted `oav watch` fast-path and check latency via `oav doctor`.",
     });
   }
 
   if (daemonInstalled && daemonRunning === false) {
-    frictions.push({
+    addFriction({
       severity: "high",
       code: "DAEMON_NOT_RUNNING",
       evidence: `Background LaunchAgent is installed but not running${daemonErrLogLines > 0 ? ` (${daemonErrLogLines} error log line(s) in watch.err.log)` : ""}.`,
@@ -269,7 +548,7 @@ export function buildInsightsData({
   }
 
   if (localDrift && (localDrift.dirty > 0 || localDrift.localOnly > 0) && !daemonInstalled) {
-    frictions.push({
+    addFriction({
       severity: "medium",
       code: "LOCAL_DRIFT_WITHOUT_DAEMON",
       evidence: `${localDrift.dirty} modified + ${localDrift.localOnly} local-only assets unsynced while background daemon is not installed.`,
@@ -281,19 +560,20 @@ export function buildInsightsData({
     .filter((c) => c.command === "push" || c.command === "drive push")
     .reduce((acc, c) => acc + c.runs, 0);
   if (manualSyncs >= 5 && !daemonInstalled) {
-    frictions.push({
+    addFriction({
       severity: "low",
       code: "MANUAL_SYNC_REPETITION",
       evidence: `${manualSyncs} manual push/drive-push runs in ${days}d without background daemon.`,
-      recommendation: "Automate routine sync via `oav daemon install` or a post-push drive mirror hook.",
+      recommendation: "Automate routine sync via `oav daemon install` or `--auto-mirror`.",
     });
   }
 
-  const counts = remoteStatus?.counts || null;
+  const counts = cloudInsights?.inventory || remoteStatus?.counts || null;
   const totalItems = counts
     ? Number(counts.items ?? (Number(counts.skills || 0) + Number(counts.rules || 0) + Number(counts.knowledge || 0)))
     : 0;
-  if (counts && totalItems > 0) {
+
+  if (!cloudInsights && counts && totalItems > 0) {
     const unused = [];
     if (Number(counts.projects || 0) === 0) unused.push("projects");
     if (Number(counts.contexts || 0) === 0) unused.push("contexts");
@@ -302,35 +582,51 @@ export function buildInsightsData({
       .reduce((a, [, v]) => a + v, 0);
     if (mcpCalls === 0) unused.push("mcp-writes");
     if (unused.length > 0) {
-      frictions.push({
+      addFriction({
         severity: "low",
         code: "UNDERUSED_CAPABILITIES",
         evidence: `Cloud vault has ${totalItems} items, but 0 recorded activity in: ${unused.join(", ")}.`,
-        recommendation: "Connect `/mcp` to Codex/Claude/Antigravity or try `oav project push` / `oav capture` on a real active repo to surface real UX friction.",
+        recommendation: "Connect `/mcp` via `oav mcp install --client all` or try `oav project push` / `oav context save`.",
       });
     }
   }
 
+  const frictions = Array.from(frictionMap.values()).sort(
+    (a, b) => sevRank[a.severity] - sevRank[b.severity] || a.code.localeCompare(b.code),
+  );
+
   return {
-    generatedAt,
-    windowDays: days,
+    generatedAt: cloudInsights?.generatedAt || generatedAt,
+    windowDays: cloudInsights?.windowDays || days,
+    telemetrySource,
     cli: {
       totalRuns,
       okRuns,
       failedRuns,
       successRate,
       totalRetries,
+      watchSyncFastPathRate,
       commands,
       errorCounts,
     },
     cloud: {
-      connected: Boolean(remoteStatus),
+      connected: Boolean(cloudInsights || remoteStatus),
       ...(remoteError ? { error: remoteError } : {}),
       counts: counts ? { ...counts, items: totalItems } : null,
-      recentSyncEvents: (remoteStatus?.recentSyncs || []).slice(0, 5),
-      auditSampleSize: (auditLogs || []).length,
+      recentSyncEvents: (cloudInsights?.recentSyncs || remoteStatus?.recentSyncs || []).slice(0, 5),
+      auditSampleSize: cloudInsights
+        ? Object.values(actions).reduce((a, v) => a + v, 0)
+        : (auditLogs || []).length,
       actors,
       actions,
+      ...(cloudInsights
+        ? {
+            principal: cloudInsights.principal,
+            trends: cloudInsights.trends,
+            adoptionFunnel: cloudInsights.adoptionFunnel,
+            mcpBreakdown: cloudInsights.mcpBreakdown,
+          }
+        : {}),
     },
     local: {
       drift: localDrift,
@@ -350,7 +646,7 @@ export function formatInsightsMarkdown(report) {
     `Generated: ${report.generatedAt}`,
     "",
     "## 1. CLI Usage & Latency",
-    `- Total runs: **${report.cli.totalRuns}** (success rate **${report.cli.successRate}%**, retries **${report.cli.totalRetries}**)`,
+    `- Total runs (${report.telemetrySource || "local"}): **${report.cli.totalRuns}** (success rate **${report.cli.successRate}%**, retries **${report.cli.totalRetries}**${report.cli.watchSyncFastPathRate !== null && report.cli.watchSyncFastPathRate !== undefined ? `, watch fast-path **${report.cli.watchSyncFastPathRate}%**` : ""})`,
   ];
 
   if (report.cli.commands.length > 0) {
@@ -359,7 +655,7 @@ export function formatInsightsMarkdown(report) {
       lines.push(`| \`oav ${c.command}\` | ${c.runs} | ${c.ok} | ${c.failed} | ${c.p50Ms} | ${c.p95Ms} |`);
     }
   } else {
-    lines.push("- No local CLI telemetry events recorded in this window yet.");
+    lines.push("- No CLI telemetry events recorded in this window yet.");
   }
 
   const errEntries = Object.entries(report.cli.errorCounts || {});
@@ -376,6 +672,23 @@ export function formatInsightsMarkdown(report) {
     lines.push(
       `- Cloud inventory: **${c.items ?? 0}** items (${c.skills ?? 0} skills, ${c.rules ?? 0} rules, ${c.knowledge ?? 0} knowledge), **${c.projects ?? 0}** projects, **${c.contexts ?? 0}** contexts, **${c.memories ?? 0}** memories, **${c.tasks ?? 0}** tasks`,
     );
+    if (report.cloud.trends) {
+      const t = report.cloud.trends;
+      lines.push(
+        `- Period trends (${report.windowDays}d WoW): syncs **${t.syncEvents.current}** (${formatTrendBadge(t.syncEvents)}), item writes **${t.itemWrites.current}** (${formatTrendBadge(t.itemWrites)}), MCP calls **${t.mcpCalls.current}** (${formatTrendBadge(t.mcpCalls)}), context writes **${t.contextWrites.current}** (${formatTrendBadge(t.contextWrites)})`,
+      );
+    }
+    if (report.cloud.mcpBreakdown) {
+      const m = report.cloud.mcpBreakdown.current;
+      lines.push(`- MCP activity (${report.windowDays}d): **${m.total}** total (**${m.reads}** read, **${m.writes}** write, **${m.errors}** errors)`);
+    }
+    if (report.cloud.adoptionFunnel?.length) {
+      const adopted = report.cloud.adoptionFunnel.filter((s) => s.adopted).length;
+      lines.push("", `### 5-Capability Adoption Funnel (${adopted}/5 Adopted)`, "| Capability | Adopted | Lifetime | Recent | Previous |", "|---|:---:|---:|---:|---:|");
+      for (const s of report.cloud.adoptionFunnel) {
+        lines.push(`| \`${s.capability}\` | ${s.adopted ? "yes" : "no"} | ${s.totalCount} | ${s.recentActivityCount} | ${s.previousActivityCount} |`);
+      }
+    }
     const actorStr = Object.entries(report.cloud.actors || {})
       .map(([k, v]) => `${k}=${v}`)
       .join(", ");

@@ -334,6 +334,84 @@ export function writeBundleToLocalDir(rootDir, bundle) {
   return { written, skipped, blocked };
 }
 
+/**
+ * Incrementally mirrors just-pushed vault assets directly into a configured `local` drive
+ * with 0 R2 downloads and strict path-containment + symlink guards.
+ */
+export function mirrorAssetsToLocalDrive(drive, pushedAssets, homeDir = os.homedir()) {
+  if (!drive || drive.driver !== "local" || !drive.path) {
+    return { skipped: true, reason: "non_local_driver", written: 0, unchanged: 0, blocked: 0, drive: drive?.name || "" };
+  }
+  const absRoot = expandHome(drive.path, homeDir);
+  if (!fs.existsSync(absRoot) && !fs.existsSync(path.dirname(absRoot))) {
+    return { skipped: true, reason: "unmounted", written: 0, unchanged: 0, blocked: 0, drive: drive.name };
+  }
+  fs.mkdirSync(absRoot, { recursive: true });
+
+  let written = 0;
+  let unchanged = 0;
+  let blocked = 0;
+  const mirroredEntries = [];
+
+  for (const asset of pushedAssets || []) {
+    if (!asset?.kind || !asset?.slug || typeof asset.content !== "string") continue;
+    const dir = asset.kind === "skill" ? "skills" : asset.kind === "rule" ? "rules" : "knowledge";
+    const relPath = `${dir}/${asset.slug}`;
+    const dest = resolveContainedPath(absRoot, relPath);
+    if (!dest) {
+      blocked += 1;
+      continue;
+    }
+    try {
+      if (fs.lstatSync(dest).isSymbolicLink()) {
+        blocked += 1;
+        continue;
+      }
+    } catch {
+      // ENOENT: new file
+    }
+    if (fs.existsSync(dest)) {
+      try {
+        if (fs.readFileSync(dest, "utf8") === asset.content) {
+          unchanged += 1;
+          continue;
+        }
+      } catch {
+        // overwrite unreadable file
+      }
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, asset.content, "utf8");
+    written += 1;
+    mirroredEntries.push({ kind: asset.kind, slug: asset.slug, dir, version: asset.version ?? 1 });
+  }
+
+  // Append newly added slugs to existing _INDEX.md without rewriting or re-downloading R2 blobs
+  if (mirroredEntries.length > 0) {
+    const indexDest = resolveContainedPath(absRoot, "_INDEX.md");
+    if (indexDest && fs.existsSync(indexDest)) {
+      try {
+        let indexContent = fs.readFileSync(indexDest, "utf8");
+        const toAppend = [];
+        for (const e of mirroredEntries) {
+          const linkNeedle = `./${e.dir}/${e.slug}`;
+          if (!indexContent.includes(linkNeedle)) {
+            toAppend.push(`- \`${e.kind}\` [${e.slug}](${linkNeedle}) (v${e.version})`);
+          }
+        }
+        if (toAppend.length > 0) {
+          if (!indexContent.endsWith("\n")) indexContent += "\n";
+          fs.writeFileSync(indexDest, `${indexContent}${toAppend.join("\n")}\n`, "utf8");
+        }
+      } catch {
+        // Non-fatal index update
+      }
+    }
+  }
+
+  return { skipped: false, written, unchanged, blocked, drive: drive.name };
+}
+
 export function readContextsFromLocalDir(rootDir) {
   const absRoot = path.resolve(rootDir);
   const ctxDir = resolveContainedPath(absRoot, "contexts");
