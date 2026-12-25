@@ -386,7 +386,7 @@ export function parseTags(raw: string): string[] {
   }
 }
 
-function mapItemRow(row: VaultItemRow): VaultItemMeta {
+export function mapItemRow(row: VaultItemRow): VaultItemMeta {
   return {
     id: row.id,
     kind: row.kind,
@@ -405,7 +405,7 @@ function mapItemRow(row: VaultItemRow): VaultItemMeta {
   };
 }
 
-function mapMemoryRow(row: MemoryRow): MemoryRecord {
+export function mapMemoryRow(row: MemoryRow): MemoryRecord {
   return {
     id: row.id,
     category: row.category,
@@ -418,7 +418,7 @@ function mapMemoryRow(row: MemoryRow): MemoryRecord {
   };
 }
 
-function mapTaskRow(row: TaskRow): TaskRecord {
+export function mapTaskRow(row: TaskRow): TaskRecord {
   return {
     id: row.id,
     title: row.title,
