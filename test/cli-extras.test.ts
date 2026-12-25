@@ -471,6 +471,15 @@ describe("Real-Usage Telemetry, Insights & macOS Proxy Auto-Detection (cli/telem
       });
       expect(insightReport.frictions.some((f: { code: string }) => f.code === "DAEMON_NOT_RUNNING")).toBe(true);
       expect(insightReport.signals.some((s: { code: string }) => s.code === "DAEMON_NOT_RUNNING")).toBe(true);
+
+      // 4. Bounded 64 KB tail read on huge crash-loop watch.err.log (>64 KB)
+      fs.writeFileSync(errLog, "Error: crash-loop line padding 0123456789\n".repeat(3000), "utf8");
+      const huge = getDaemonStatus({
+        homeDir: tmpHome,
+        launchctlOutput: `-\t1\t${LAUNCH_AGENT_LABEL}\n`,
+      });
+      expect(huge.errLogLines).toBeGreaterThan(1000);
+      expect(huge.errLogLines).toBeLessThan(2000); // Proves bounded 64KB tail, not all 3000 lines
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }

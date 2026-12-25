@@ -300,6 +300,21 @@ export function parseLaunchctlListLine(output, label = LAUNCH_AGENT_LABEL) {
   return { found: false, running: false, pid: null, lastExitStatus: null };
 }
 
+const MAX_ERR_LOG_TAIL_BYTES = 64 * 1024;
+
+function readTailUtf8(filePath, maxBytes = MAX_ERR_LOG_TAIL_BYTES) {
+  const stat = fs.statSync(filePath);
+  if (stat.size <= maxBytes) return fs.readFileSync(filePath, "utf8");
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function getDaemonStatus(opts = {}) {
   const homeDir = opts.homeDir || os.homedir();
   const plistPath = getLaunchAgentPath(homeDir);
@@ -309,7 +324,7 @@ export function getDaemonStatus(opts = {}) {
   let errLogLines = 0;
   if (fs.existsSync(errLogPath)) {
     try {
-      const raw = fs.readFileSync(errLogPath, "utf8");
+      const raw = readTailUtf8(errLogPath);
       errLogLines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
     } catch {
       errLogLines = 0;

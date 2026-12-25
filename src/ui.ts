@@ -655,11 +655,19 @@ export function renderDashboardHtml(vaultName: string): string {
           ...(bundle.contexts || []).map((cx) => cx.r2Key),
         ].filter(Boolean);
         const blobs = {};
+        const chunks = [];
         for (let i = 0; i < keys.length; i += 25) {
-          const res = await api("/api/export/blobs", {
-            method: "POST",
-            body: JSON.stringify({ keys: keys.slice(i, i + 25) }),
-          });
+          chunks.push(keys.slice(i, i + 25));
+        }
+        const chunkResults = await Promise.all(
+          chunks.map((chunk) =>
+            api("/api/export/blobs", {
+              method: "POST",
+              body: JSON.stringify({ keys: chunk }),
+            }),
+          ),
+        );
+        for (const res of chunkResults) {
           Object.assign(blobs, res.blobs || {});
         }
         for (const it of bundle.items || []) {

@@ -17,6 +17,7 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
   };
 
   let r2DeleteCalls = 0;
+  let failNextDeleteBatch = false;
 
   const VAULT_BUCKET = {
     async put(key: string, value: string) {
@@ -38,7 +39,11 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
   } as unknown as R2Bucket;
 
   const VAULT_DB = {
-    async batch(stmts: Array<{ _exec: () => Promise<{ results?: unknown[]; meta?: { changes: number } }> }>) {
+    async batch(stmts: Array<{ _sql?: string; _exec: () => Promise<{ results?: unknown[]; meta?: { changes: number } }> }>) {
+      if (failNextDeleteBatch && stmts.some((s) => s._sql && /^\s*DELETE\s+/i.test(s._sql))) {
+        failNextDeleteBatch = false;
+        throw new Error("Simulated transient D1 delete failure");
+      }
       const out = [];
       for (const s of stmts) {
         const res = await s._exec();
@@ -49,6 +54,7 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
     prepare(sql: string) {
       let args: unknown[] = [];
       const stmt = {
+        _sql: sql,
         bind(...values: unknown[]) {
           args = values;
           return stmt;
@@ -257,6 +263,9 @@ function createPlatformMockEnv(apiKey = "master-secret-key") {
     _r2Store: r2Store,
     _tables: tables,
     _getR2DeleteCalls: () => r2DeleteCalls,
+    _failNextDeleteBatch: () => {
+      failNextDeleteBatch = true;
+    },
   };
 }
 
@@ -623,12 +632,28 @@ describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallb
     expect(delCtx.status).toBe(200);
     expect(env._tables.audit_logs.some((l) => l.action === "context.delete" && l.resource === "context/tmp-ctx")).toBe(true);
 
-    // 4. Web UI uses Free-tier-safe chunked export (manifestOnly=1 + /api/export/blobs) and zero inline onclick=
+    // 3b. D1-first delete safety: if D1 DELETE fails transiently, R2 blobs remain untouched (no dangling 502)
+    await app.request(
+      "/api/items/rule/d1-first.md",
+      { method: "PUT", headers: auth, body: JSON.stringify({ content: "# Keep safe" }) },
+      env,
+    );
+    const r2DeletesBeforeFail = env._getR2DeleteCalls();
+    env._failNextDeleteBatch();
+    const failedDel = await app.request("/api/items/rule/d1-first.md", { method: "DELETE", headers: auth }, env);
+    expect(failedDel.status).toBe(500);
+    expect(env._getR2DeleteCalls()).toBe(r2DeletesBeforeFail);
+    expect(env._r2Store.has("rule/d1-first.md")).toBe(true);
+    const stillReadable = await app.request("/api/items/rule/d1-first.md", { headers: auth }, env);
+    expect(stillReadable.status).toBe(200);
+
+    // 4. Web UI uses Free-tier-safe parallel chunked export (manifestOnly=1 + /api/export/blobs) and zero inline onclick=
     const uiRes = await app.request("/", {}, env);
     expect(uiRes.status).toBe(200);
     const html = await uiRes.text();
     expect(html).toContain("/api/export/bundle?manifestOnly=1");
     expect(html).toContain("/api/export/blobs");
+    expect(html).toContain("Promise.all(");
     expect(html).not.toMatch(/\sonclick\s*=/i);
   });
 });

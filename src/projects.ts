@@ -570,10 +570,6 @@ export async function deleteProject(
   if (!projRes?.results?.[0]) return false;
 
   const files = (filesRes?.results ?? []) as Array<{ r2_key: string }>;
-  await deleteR2KeysBatch(
-    env.VAULT_BUCKET,
-    files.map((f) => f.r2_key),
-  );
 
   const deleteStmts: D1PreparedStatement[] = [
     env.VAULT_DB.prepare("DELETE FROM project_files WHERE project_slug = ?").bind(slug),
@@ -583,5 +579,9 @@ export async function deleteProject(
     deleteStmts.push(buildAuditStatement(env.VAULT_DB, audit));
   }
   await env.VAULT_DB.batch(deleteStmts);
+  await deleteR2KeysBatch(
+    env.VAULT_BUCKET,
+    files.map((f) => f.r2_key),
+  );
   return true;
 }

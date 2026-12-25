@@ -967,7 +967,6 @@ export async function deleteVaultItem(
   if (!existing) return false;
 
   const versionKeys = ((verRes?.results ?? []) as Array<{ r2_key: string }>).map((v) => v.r2_key);
-  await deleteR2KeysBatch(env.VAULT_BUCKET, [existing.r2_key, ...versionKeys]);
 
   const deleteStmts: D1PreparedStatement[] = [
     env.VAULT_DB.prepare("DELETE FROM vault_items WHERE id = ?").bind(existing.id),
@@ -980,6 +979,7 @@ export async function deleteVaultItem(
     deleteStmts.push(buildAuditStatement(env.VAULT_DB, audit));
   }
   await env.VAULT_DB.batch(deleteStmts);
+  await deleteR2KeysBatch(env.VAULT_BUCKET, [existing.r2_key, ...versionKeys]);
   return true;
 }
 

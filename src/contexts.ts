@@ -395,7 +395,6 @@ export async function deleteContext(
     .first<{ id: string; r2_key: string }>();
 
   if (!existing) return false;
-  await env.VAULT_BUCKET.delete(existing.r2_key);
 
   const deleteStmts: D1PreparedStatement[] = [
     env.VAULT_DB.prepare("DELETE FROM contexts WHERE id = ?").bind(existing.id),
@@ -404,6 +403,7 @@ export async function deleteContext(
     deleteStmts.push(buildAuditStatement(env.VAULT_DB, audit));
   }
   await env.VAULT_DB.batch(deleteStmts);
+  await env.VAULT_BUCKET.delete(existing.r2_key);
   return true;
 }
 
