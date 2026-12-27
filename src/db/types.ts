@@ -129,11 +129,16 @@ export interface SyncEventRecord {
   createdAt: string;
 }
 
+export interface VaultAiBinding {
+  run(model: string, input: Record<string, unknown>): Promise<unknown>;
+}
+
 export interface VaultEnv {
   VAULT_DB: D1Database;
   VAULT_BUCKET: R2Bucket;
   VAULT_API_KEY?: string;
   VAULT_NAME?: string;
+  AI?: VaultAiBinding;
 }
 
 export interface BatchUpsertInput {

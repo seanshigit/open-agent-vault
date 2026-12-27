@@ -7,11 +7,17 @@ import {
   isFtsAvailable,
   markFtsUnavailable,
   parseTags,
-  sanitizeFtsQuery,
   type AuditInput,
   type VaultEnv,
 } from "./db";
 import { assertNoSecrets } from "./redaction";
+import {
+  applyOptionalAiRerank,
+  buildMultiTermLikeClause,
+  hybridCandidateLimit,
+  planHybridSearch,
+  rankHybridCandidates,
+} from "./search";
 
 export interface ContextMeta {
   id: string;
@@ -136,41 +142,79 @@ export async function listContexts(
 ): Promise<ContextMeta[]> {
   const limit = clampLimit(opts.limit);
 
-  if (opts.query?.trim() && isFtsAvailable(env.VAULT_DB)) {
-    const ftsQuery = sanitizeFtsQuery(opts.query);
-    if (ftsQuery) {
-      try {
-        const extra: string[] = [];
-        const binds: unknown[] = [ftsQuery];
-        if (opts.project?.trim()) {
-          extra.push("AND c.project = ?");
-          binds.push(opts.project.trim());
-        }
-        if (opts.sourceAgent?.trim()) {
-          extra.push("AND c.source_agent = ?");
-          binds.push(opts.sourceAgent.trim());
-        }
-        binds.push(limit);
-        const ftsRes = await env.VAULT_DB.prepare(
-          `SELECT c.* FROM contexts c
-           JOIN contexts_fts f ON f.ctx_id = c.id
-           WHERE contexts_fts MATCH ? ${extra.join(" ")}
-           ORDER BY bm25(contexts_fts) LIMIT ?`,
-        )
-          .bind(...binds)
-          .all<ContextRow>();
-        if (ftsRes.results && ftsRes.results.length > 0) {
-          return ftsRes.results.map(mapContextRow);
-        }
-      } catch {
-        markFtsUnavailable(env.VAULT_DB);
+  if (!opts.query?.trim()) {
+    const clauses: string[] = [];
+    const binds: unknown[] = [];
+    if (opts.project?.trim()) {
+      clauses.push("project = ?");
+      binds.push(opts.project.trim());
+    }
+    if (opts.sourceAgent?.trim()) {
+      clauses.push("source_agent = ?");
+      binds.push(opts.sourceAgent.trim());
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    binds.push(limit);
+    const res = await env.VAULT_DB.prepare(
+      `SELECT * FROM contexts ${where} ORDER BY updated_at DESC LIMIT ?`,
+    )
+      .bind(...binds)
+      .all<ContextRow>();
+    return (res.results ?? []).map(mapContextRow);
+  }
+
+  // contexts searches 5 text columns: K <= 7 keeps SQL binds <= 35 + 3 = 38 <= 40
+  const plan = planHybridSearch(opts.query, 7);
+  const candidateLimit = hybridCandidateLimit(limit);
+  const rankContexts = async (rows: ContextRow[], fromFts: boolean): Promise<ContextMeta[]> => {
+    const mapped = rows.map(mapContextRow);
+    const scored = rankHybridCandidates(
+      plan,
+      mapped.map((x, idx) => ({
+        item: x,
+        primary: `${x.slug} ${x.title}`,
+        mid: `${x.summary} ${x.tags.join(" ")}`,
+        body: x.preview,
+        updatedAt: x.updatedAt,
+        stableKey: x.slug,
+        ftsRankIndex: fromFts ? idx : undefined,
+      })),
+    );
+    return applyOptionalAiRerank(env, plan.raw, scored, limit);
+  };
+
+  if (!plan.preferLike && plan.ftsQuery && isFtsAvailable(env.VAULT_DB)) {
+    try {
+      const extra: string[] = [];
+      const binds: unknown[] = [plan.ftsQuery];
+      if (opts.project?.trim()) {
+        extra.push("AND c.project = ?");
+        binds.push(opts.project.trim());
       }
+      if (opts.sourceAgent?.trim()) {
+        extra.push("AND c.source_agent = ?");
+        binds.push(opts.sourceAgent.trim());
+      }
+      binds.push(candidateLimit);
+      const ftsRes = await env.VAULT_DB.prepare(
+        `SELECT c.* FROM contexts c
+         JOIN contexts_fts f ON f.ctx_id = c.id
+         WHERE contexts_fts MATCH ? ${extra.join(" ")}
+         ORDER BY bm25(contexts_fts) LIMIT ?`,
+      )
+        .bind(...binds)
+        .all<ContextRow>();
+      if (ftsRes.results && ftsRes.results.length > 0) {
+        const ranked = await rankContexts(ftsRes.results, true);
+        if (ranked.length > 0) return ranked;
+      }
+    } catch {
+      markFtsUnavailable(env.VAULT_DB);
     }
   }
 
   const clauses: string[] = [];
   const binds: unknown[] = [];
-
   if (opts.project?.trim()) {
     clauses.push("project = ?");
     binds.push(opts.project.trim());
@@ -179,34 +223,20 @@ export async function listContexts(
     clauses.push("source_agent = ?");
     binds.push(opts.sourceAgent.trim());
   }
-  if (opts.query?.trim()) {
-    const like = `%${opts.query.trim()}%`;
-    clauses.push("(slug LIKE ? OR title LIKE ? OR summary LIKE ? OR preview LIKE ? OR tags LIKE ?)");
-    binds.push(like, like, like, like, like);
-  }
-
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  binds.push(limit);
+  const like = buildMultiTermLikeClause(
+    ["slug", "title", "summary", "preview", "tags"],
+    plan.likeTerms,
+  );
+  clauses.push(like.sql);
+  binds.push(...like.binds, candidateLimit);
 
   const res = await env.VAULT_DB.prepare(
-    `SELECT * FROM contexts ${where} ORDER BY updated_at DESC LIMIT ?`,
+    `SELECT * FROM contexts WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC LIMIT ?`,
   )
     .bind(...binds)
     .all<ContextRow>();
 
-  const mapped = (res.results ?? []).map(mapContextRow);
-  if (opts.query?.trim()) {
-    const needle = opts.query.trim().toLowerCase();
-    mapped.sort((a, b) => {
-      const score = (x: ContextMeta) =>
-        (x.slug.toLowerCase().includes(needle) ? 4 : 0) +
-        (x.title.toLowerCase().includes(needle) ? 3 : 0) +
-        (x.summary.toLowerCase().includes(needle) ? 2 : 0) +
-        (x.preview.toLowerCase().includes(needle) ? 1 : 0);
-      return score(b) - score(a);
-    });
-  }
-  return mapped;
+  return rankContexts(res.results ?? [], false);
 }
 
 export async function getContext(

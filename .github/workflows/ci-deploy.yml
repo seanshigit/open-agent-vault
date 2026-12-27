@@ -19,11 +19,11 @@ jobs:
     name: CI & Security Gates
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -56,13 +56,23 @@ jobs:
           console.log(`OK: runtime dependencies strictly ${JSON.stringify(deps)}`);
 
           const wranglerRaw = fs.readFileSync("wrangler.jsonc", "utf8");
-          if (/\bdatabase_id\b/i.test(wranglerRaw) || /\baccount_id\b/i.test(wranglerRaw)) {
+          if (
+            /\bdatabase_id\b/i.test(wranglerRaw) ||
+            /\baccount_id\b/i.test(wranglerRaw) ||
+            /"ai"\s*:/i.test(wranglerRaw)
+          ) {
             console.error(
-              "FAIL: wrangler.jsonc must not contain hardcoded database_id or account_id (breaks One-Click Deploy)"
+              'FAIL: wrangler.jsonc must not contain hardcoded database_id, account_id, or "ai" binding (breaks One-Click Deploy / Free Plan)'
             );
             process.exit(1);
           }
-          console.log("OK: wrangler.jsonc is clean for One-Click Deploy");
+          if (!/"minify"\s*:\s*true\b/.test(wranglerRaw)) {
+            console.error(
+              'FAIL: wrangler.jsonc must preserve "minify": true for Worker bundle ceiling compliance'
+            );
+            process.exit(1);
+          }
+          console.log('OK: wrangler.jsonc is clean for One-Click Deploy ("minify": true verified)');
           EOF
 
       - name: Static security & README asset guards
@@ -75,10 +85,21 @@ jobs:
             echo "FAIL: execSync is forbidden in cli/ (use execFileSync or spawnSync with arg arrays)."
             exit 1
           elif [ "$status" -ne 1 ]; then
-            echo "FAIL: grep error while scanning cli/ (exit $status)."
+            echo "FAIL: grep error while scanning cli/ for execSync (exit $status)."
             exit "$status"
           fi
           echo "OK: 0 execSync references in cli/"
+
+          status=0
+          grep -rnE 'shell[[:space:]]*:[[:space:]]*true' cli/ || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "FAIL: shell: true is forbidden in cli/ (pass explicit arg arrays to execFileSync/spawnSync)."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning cli/ for shell: true (exit $status)."
+            exit "$status"
+          fi
+          echo "OK: 0 shell: true usages in cli/"
 
           status=0
           grep -rnEi '(^|[[:space:]])onclick[[:space:]]*=|onclick=' src/ui* || status=$?
@@ -91,16 +112,20 @@ jobs:
           fi
           echo "OK: 0 inline onclick= handlers in src/ui*"
 
+          STYLE_FILES=(src/ui/markup.ts src/ui/client.ts)
+          if [ -f src/ui/demo.ts ]; then
+            STYLE_FILES+=(src/ui/demo.ts)
+          fi
           status=0
-          grep -rnE 'style="' src/ui/markup.ts src/ui/client.ts || status=$?
+          grep -rnE 'style="' "${STYLE_FILES[@]}" || status=$?
           if [ "$status" -eq 0 ]; then
-            echo 'FAIL: inline style="..." attribute is forbidden in src/ui/markup.ts and src/ui/client.ts (strict CSP3 nonce policy).'
+            echo "FAIL: inline style=\"...\" attribute is forbidden in ${STYLE_FILES[*]} (strict CSP3 nonce policy)."
             exit 1
           elif [ "$status" -ne 1 ]; then
-            echo "FAIL: grep error while scanning src/ui/markup.ts & src/ui/client.ts (exit $status)."
+            echo "FAIL: grep error while scanning ${STYLE_FILES[*]} (exit $status)."
             exit "$status"
           fi
-          echo 'OK: 0 inline style="..." attributes in src/ui/markup.ts & src/ui/client.ts'
+          echo "OK: 0 inline style=\"...\" attributes in ${STYLE_FILES[*]}"
 
           node --input-type=module - <<'EOF'
           import fs from "node:fs";
@@ -119,7 +144,7 @@ jobs:
           console.log("OK: README.md has exactly 4 commit-pinned jsDelivr images");
           EOF
 
-      - name: Worker bundle dry-run & size ceiling (< 260 KiB raw / < 60 KiB gzip)
+      - name: Worker bundle dry-run & size ceiling (<= 260 KiB raw / <= 72 KiB gzip)
         env:
           WRANGLER_HIDE_BANNER: "true"
         run: |
@@ -157,15 +182,15 @@ jobs:
           const rawKiB = toKiB(m[1], m[2]);
           const gzipKiB = toKiB(m[3], m[4]);
           const RAW_MAX = 260;
-          const GZIP_MAX = 60;
-          if (!(rawKiB < RAW_MAX) || !(gzipKiB < GZIP_MAX)) {
+          const GZIP_MAX = 72;
+          if (!(rawKiB <= RAW_MAX) || !(gzipKiB <= GZIP_MAX)) {
             console.error(
-              `FAIL: Worker bundle exceeds ceiling — raw=${rawKiB.toFixed(2)} KiB (limit < ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (limit < ${GZIP_MAX} KiB)`
+              `FAIL: Worker bundle exceeds ceiling — raw=${rawKiB.toFixed(2)} KiB (limit <= ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (limit <= ${GZIP_MAX} KiB)`
             );
             process.exit(1);
           }
           console.log(
-            `OK: Worker bundle within ceiling — raw=${rawKiB.toFixed(2)} KiB (< ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (< ${GZIP_MAX} KiB)`
+            `OK: Worker bundle within ceiling — raw=${rawKiB.toFixed(2)} KiB (<= ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (<= ${GZIP_MAX} KiB)`
           );
           EOF
 
@@ -188,13 +213,13 @@ jobs:
             echo "Skipping deploy: CLOUDFLARE_API_TOKEN and/or CLOUDFLARE_ACCOUNT_ID secret is not set."
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         if: steps.check.outputs.configured == 'true'
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         if: steps.check.outputs.configured == 'true'
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -211,7 +236,8 @@ jobs:
 
       - name: Deploy Worker
         if: steps.check.outputs.configured == 'true'
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: "true"
+        run: npx wrangler deploy

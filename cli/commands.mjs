@@ -4,6 +4,8 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   SUPPORTED_TARGETS,
+  captureAgentTranscript,
+  checkCompiledRulesDrift,
   compileAllTargets,
   compileRulesForTarget,
   findLatestTranscript,
@@ -22,11 +24,14 @@ import {
   validateDriveName,
 } from "./drives.mjs";
 import {
+  createMasterRulesRecompileController,
   getDaemonStatus,
   installDaemon,
+  runAutoCaptureScan,
   startVaultWatcher,
   uninstallDaemon,
   validateAutoMirrorTarget,
+  validateMasterRulesPath,
 } from "./watch.mjs";
 import {
   appendTelemetryEvent,
@@ -38,8 +43,11 @@ import {
 } from "./telemetry.mjs";
 import { cmdMcp } from "./mcp-installer.mjs";
 import { cmdDoctor } from "./doctor.mjs";
+import { cmdHooks } from "./hooks.mjs";
+import { cmdDiff, cmdResolve } from "./merge.mjs";
+import { cmdUpgrade } from "./upgrade.mjs";
 
-export { cmdMcp, cmdDoctor };
+export { cmdMcp, cmdDoctor, cmdHooks, cmdDiff, cmdResolve, cmdUpgrade };
 
 export const HELP_TEXT = `Open Agent Vault CLI (oav)
 
@@ -48,12 +56,21 @@ Commands:
   oav status                                       Compare local skills/rules with cloud
   oav push [--force] [--allow-secrets] [--e2ee]    Upload changed local skills & rules
   oav pull [--force] [--no-backup] [--e2ee]        Restore cloud skills & rules locally
-  oav watch [--debounce 3000] [--auto-mirror all]  Watch local rules/skills (targeted fast-path)
-  oav daemon <install|uninstall|status> [--auto-mirror] Manage macOS LaunchAgent background sync
+  oav diff [kind] [slug] [--e2ee] [--json]         Show unified diffs & conflict status vs cloud
+  oav resolve <kind> <slug> --keep <local|remote|merge> [--no-push] [--no-backup] [--e2ee]
+                                                   3-way diff3 merge & safe conflict resolution
+  oav watch [--debounce 3000] [--auto-mirror all] [--master-rules <path>] [--readonly] [--auto-capture]
+                                                   Watch local rules/skills (targeted fast-path)
+  oav daemon <install|uninstall|status> [--auto-mirror] [--auto-capture]
+                                                   Manage macOS LaunchAgent background sync
+  oav hooks <install|status|uninstall|run> [--git [dir]] [--agent claude] [--all] [--dry-run] [--json]
+                                                   Install/manage Git post-commit & Claude Stop hooks
   oav mcp <install|status|uninstall> --client <c>  One-click MCP setup (codex/claude/antigravity/cursor)
-  oav doctor [--json]                              7-point end-to-end health & security diagnostics
-  oav rules <compile|sync> [masterPath] [--target] Compile & distribute master/AGENTS.md
-  oav capture [--file <path>] [--slug <slug>]      Capture & redact local session transcript
+  oav doctor [--json]                              8-point end-to-end health, drift & security diagnostics
+  oav rules <compile|sync|drift> [masterPath] [--target <name>] [--readonly] [--dry-run] [--json]
+                                                   Compile, sync (0444 readonly), & check rules drift
+  oav capture [--file <path>] [--agent <name>] [--slug <slug>] [--quiet]
+                                                   Capture & redact local session transcript
   oav history <kind> <slug>                        List version snapshots of a vault item
   oav revert <kind> <slug> <version>               Roll back a vault item to a prior version
   oav audit [--limit 50] [--action] [--actor]      View agent & API write audit log
@@ -77,7 +94,8 @@ Commands:
   oav drive list / remove <name>                   Manage configured cloud drives
   oav drive push [name] [--all] [--include-projects] Sync portable AI bundle to cloud drive(s)
   oav drive pull [name]                            Pull contexts from cloud drive into Vault
-  oav insights [--days 7] [--json] [--upload-telemetry] [--save-report] Real CLI + cloud insights & funnel`;
+  oav insights [--days 7] [--json] [--upload-telemetry] [--save-report] Real CLI + cloud insights & funnel
+  oav upgrade [--check] [--json]                   Check pinned npm/GitHub releases & safely upgrade CLI`;
 
 export async function cmdStatus(ctx) {
   const cfg = ctx.loadConfig();
@@ -653,15 +671,64 @@ export function resolveAutoMirrorDrives(cfg, rawTarget) {
 }
 
 export async function runWatchSyncBatch(ctx, cfg, changedFiles, flags, autoMirrorTarget, opts = {}) {
-  console.log(`[watch] Detected ${changedFiles.length} change(s); syncing...`);
-  const t0 = performance.now();
   const telemetryOpts = opts.telemetryOpts || {};
   const mirrorFn = opts.mirrorFn || mirrorAssetsToLocalDrive;
+  let effectiveFiles = changedFiles;
+  let recompiled = false;
+  let suppressedCount = 0;
+
+  if (opts.recompileController) {
+    const tRec = performance.now();
+    try {
+      const rc = opts.recompileController.processBatch(changedFiles);
+      effectiveFiles = rc.filesToSync;
+      recompiled = rc.recompiled;
+      suppressedCount = rc.suppressedCount;
+      if (rc.recompiled) {
+        appendTelemetryEvent(
+          {
+            cmd: "watch",
+            sub: "rules-recompile",
+            durationMs: rc.recompileDurationMs,
+            ok: true,
+            proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+          },
+          telemetryOpts,
+        );
+        console.log(
+          `[watch] Recompiled ${rc.recompileResult?.targets?.length ?? 0} rule target(s) from master rules.`,
+        );
+      }
+    } catch (recErr) {
+      appendTelemetryEvent(
+        {
+          cmd: "watch",
+          sub: "rules-recompile",
+          durationMs: performance.now() - tRec,
+          ok: false,
+          errorCategory: classifyError(recErr),
+          proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+        },
+        telemetryOpts,
+      );
+      console.error(
+        `[watch] Master rules recompile error: ${recErr instanceof Error ? recErr.message : String(recErr)}`,
+      );
+      return { ok: false, error: recErr, recompiled: false, suppressedCount };
+    }
+
+    if (effectiveFiles.length === 0) {
+      return { ok: true, mode: "noop", pushed: [], recompiled, suppressedCount };
+    }
+  }
+
+  console.log(`[watch] Detected ${effectiveFiles.length} change(s); syncing...`);
+  const t0 = performance.now();
   let pushRes;
 
   try {
     pushRes = ctx.cmdPushTargeted
-      ? await ctx.cmdPushTargeted(changedFiles, flags)
+      ? await ctx.cmdPushTargeted(effectiveFiles, flags)
       : (await ctx.cmdPush(flags), { mode: "full", pushed: [] });
 
     const mode = pushRes?.mode || "full";
@@ -689,7 +756,7 @@ export async function runWatchSyncBatch(ctx, cfg, changedFiles, flags, autoMirro
       telemetryOpts,
     );
     console.error(`[watch] Sync error (will not overwrite conflicts): ${err.message}`);
-    return { ok: false, error: err };
+    return { ok: false, error: err, recompiled, suppressedCount };
   }
 
   // Incremental local drive auto-mirror (isolated per drive so I/O failures never taint cloud sync telemetry)
@@ -722,31 +789,84 @@ export async function runWatchSyncBatch(ctx, cfg, changedFiles, flags, autoMirro
       }
     }
   }
-  return { ok: true, mode: pushRes?.mode || "full", pushed: pushedAssets };
+  return { ok: true, mode: pushRes?.mode || "full", pushed: pushedAssets, recompiled, suppressedCount };
 }
 
 export async function cmdWatch(ctx, flags) {
   const cfg = ctx.loadConfig();
+  const homeDir = ctx.homeDir || os.homedir();
+  const cwd = ctx.cwd || process.cwd();
   const debounceMs = flags.debounce ? Number(flags.debounce) : 3000;
   const autoMirrorTarget = validateAutoMirrorTarget(flags["auto-mirror"]);
+  const masterRulesRaw =
+    typeof flags["master-rules"] === "string"
+      ? flags["master-rules"]
+      : typeof cfg.masterRulesPath === "string"
+        ? cfg.masterRulesPath
+        : "";
+  const rulesReadonly = Boolean(flags.readonly || cfg.rulesReadonly);
+  const autoCapture = Boolean(flags["auto-capture"]);
+
+  let recompileController = null;
   const watchPaths = [
     ...(cfg.rules || ctx.DEFAULT_RULE_FILES).map((r) => r.targetPath),
     ...(cfg.skillRoots || ctx.DEFAULT_SKILL_ROOTS),
     ...(cfg.knowledge || []).map((k) => k.targetPath),
   ];
 
+  if (masterRulesRaw) {
+    const validatedMaster = validateMasterRulesPath(masterRulesRaw, homeDir, cwd);
+    recompileController = createMasterRulesRecompileController({
+      masterPath: validatedMaster.rawPath,
+      readonly: rulesReadonly,
+      debounceMs,
+      homeDir,
+      cwd,
+    });
+    if (fs.existsSync(validatedMaster.absPath)) {
+      watchPaths.push(validatedMaster.absPath);
+    }
+  }
+
   const watcher = startVaultWatcher(
     watchPaths,
     async (changedFiles) => {
-      await runWatchSyncBatch(ctx, cfg, changedFiles, flags, autoMirrorTarget);
+      await runWatchSyncBatch(ctx, cfg, changedFiles, flags, autoMirrorTarget, {
+        homeDir,
+        recompileController,
+      });
     },
-    { debounceMs },
+    { debounceMs, homeDir },
   );
 
+  let autoCaptureTimer = null;
+  let captureInFlight = false;
+  if (autoCapture) {
+    const intervalMs =
+      flags["capture-interval"] && Number.isFinite(Number(flags["capture-interval"]))
+        ? Math.max(5_000, Number(flags["capture-interval"]))
+        : 60_000;
+    autoCaptureTimer = setInterval(async () => {
+      if (captureInFlight) return;
+      captureInFlight = true;
+      try {
+        const res = await runAutoCaptureScan(ctx, cfg, { homeDir });
+        if (res.captured > 0) {
+          console.log(`[watch] Auto-captured ${res.captured} idle session(s): ${res.slugs.join(", ")}`);
+        }
+      } catch (err) {
+        console.warn(`[watch] Auto-capture scan warning: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        captureInFlight = false;
+      }
+    }, intervalMs);
+  }
+
   console.log(
-    `Watching ${watcher.watchedPaths.length} path(s) (debounce=${debounceMs}ms${autoMirrorTarget ? `, auto-mirror=${autoMirrorTarget}` : ""}). Press Ctrl+C to stop.`,
+    `Watching ${watcher.watchedPaths.length} path(s) (debounce=${debounceMs}ms${autoMirrorTarget ? `, auto-mirror=${autoMirrorTarget}` : ""}${recompileController ? `, master-rules=${recompileController.master.rawPath}` : ""}${autoCapture ? ", auto-capture=on" : ""}). Press Ctrl+C to stop.`,
   );
   const shutdown = () => {
+    if (autoCaptureTimer) clearInterval(autoCaptureTimer);
     watcher.close();
     process.exit(0);
   };
@@ -758,9 +878,10 @@ export async function cmdDaemon(sub, flags) {
   const debounceMs = flags.debounce ? Number(flags.debounce) : 3000;
   if (sub === "install") {
     const autoMirror = validateAutoMirrorTarget(flags["auto-mirror"]);
-    const res = installDaemon({ debounceMs, autoMirror });
+    const autoCapture = Boolean(flags["auto-capture"]);
+    const res = installDaemon({ debounceMs, autoMirror, autoCapture });
     console.log(
-      `Installed LaunchAgent ${res.label} at ${res.plistPath} (loaded=${res.loaded}${autoMirror ? `, autoMirror=${autoMirror}` : ""}).`,
+      `Installed LaunchAgent ${res.label} at ${res.plistPath} (loaded=${res.loaded}${autoMirror ? `, autoMirror=${autoMirror}` : ""}${autoCapture ? ", autoCapture=true" : ""}).`,
     );
     return;
   }
@@ -780,13 +901,22 @@ export async function cmdDaemon(sub, flags) {
     console.log(`Daemon ${st.label}: ${st.installed ? "installed" : "not installed"}, ${runInfo}${errInfo} (${st.plistPath})`);
     return;
   }
-  throw new Error("Usage: oav daemon <install|uninstall|status> [--debounce 3000] [--auto-mirror <name|all>]");
+  throw new Error("Usage: oav daemon <install|uninstall|status> [--debounce 3000] [--auto-mirror <name|all>] [--auto-capture]");
 }
 
-export async function cmdRules(ctx, sub, rest, flags) {
+export async function cmdRules(ctx, sub, rest, flags = {}) {
   const masterPath = rest[0] || "master/AGENTS.md";
+  const homeDir = ctx?.homeDir || os.homedir();
+  const cwd = ctx?.cwd || process.cwd();
+  const targets =
+    typeof flags.target === "string" && flags.target.trim()
+      ? [flags.target.trim().toLowerCase()]
+      : SUPPORTED_TARGETS;
+
   if (sub === "compile") {
-    const abs = ctx.expandHome(masterPath);
+    const abs = masterPath.startsWith("~/")
+      ? ctx.expandHome(masterPath, homeDir)
+      : path.resolve(cwd, masterPath);
     if (!fs.existsSync(abs)) throw new Error(`Master rules file not found: ${abs}`);
     const src = fs.readFileSync(abs, "utf8");
     if (flags.target) {
@@ -801,38 +931,83 @@ export async function cmdRules(ctx, sub, rest, flags) {
     return;
   }
   if (sub === "sync") {
-    const res = syncCompiledRules(masterPath, { dryRun: Boolean(flags["dry-run"]) });
-    for (const t of res.targets) {
-      console.log(`  [${flags["dry-run"] ? "dry-run" : "synced"}] ${t.target} -> ${t.path} (${t.bytes} B)`);
+    const readonly = Boolean(flags.readonly);
+    const res = syncCompiledRules(masterPath, {
+      homeDir,
+      cwd,
+      targets,
+      readonly,
+      dryRun: Boolean(flags["dry-run"]),
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      for (const t of res.targets) {
+        console.log(
+          `  [${flags["dry-run"] ? "dry-run" : "synced"}] ${t.target} -> ${t.path} (${t.bytes} B${readonly ? ", readonly 0444" : ""})`,
+        );
+      }
     }
-    return;
+    return res;
   }
-  throw new Error("Usage: oav rules <compile|sync> [masterPath] [--target <name>] [--dry-run]");
+  if (sub === "drift") {
+    const res = checkCompiledRulesDrift(masterPath, { homeDir, cwd, targets });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Master rules: ${res.masterPath} (sha256:${res.masterSha256.slice(0, 12)})`);
+      for (const t of res.targets) {
+        const roTag = t.readonly ? " [0444]" : "";
+        console.log(`  [${t.status.padEnd(15)}] ${t.target.padEnd(12)} -> ${t.path}${roTag}`);
+      }
+      if (!res.inSync) {
+        console.log("\nDrift detected. Re-sync with: oav rules sync --readonly");
+      }
+    }
+    if (!res.inSync && !ctx?.skipExitCode) {
+      process.exitCode = 1;
+    }
+    return res;
+  }
+  throw new Error(
+    "Usage: oav rules <compile|sync|drift> [masterPath] [--target <name>] [--readonly] [--dry-run] [--json]",
+  );
 }
 
-export async function cmdCapture(ctx, flags) {
-  let filePath = flags.file ? ctx.expandHome(String(flags.file)) : null;
+export async function cmdCapture(ctx, flags = {}) {
+  const homeDir = ctx?.homeDir || os.homedir();
+  const quiet = Boolean(flags.quiet);
+  let filePath = flags.file ? ctx.expandHome(String(flags.file), homeDir) : null;
   let agent = typeof flags.agent === "string" ? flags.agent : "";
   if (!filePath) {
-    const latest = findLatestTranscript();
-    if (!latest) throw new Error("No local session transcript found. Pass --file <path>.");
+    const latest = findLatestTranscript(homeDir, { agent: agent || undefined });
+    if (!latest) {
+      if (quiet) return { skipped: true, reason: "no_transcript" };
+      throw new Error("No local session transcript found. Pass --file <path>.");
+    }
     filePath = latest.path;
     agent = agent || latest.agent;
   }
-  const raw = fs.readFileSync(filePath, "utf8");
-  const parsed = parseSessionTranscript(raw, {
+
+  const parsed = captureAgentTranscript(filePath, {
     agent: agent || "local-session",
     title: typeof flags.title === "string" ? flags.title : undefined,
   });
 
   if (flags["dry-run"]) {
     process.stdout.write(parsed.content);
-    return;
+    return parsed;
   }
 
   const cfg = ctx.loadConfig();
   const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-  const slug = String(flags.slug || `capture-${stamp}`);
+  const safeAgent = String(agent || "session").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 20) || "session";
+  const slug = String(
+    flags.slug ||
+      (quiet
+        ? `session-${safeAgent}-${ctx.sha256(filePath).slice(0, 8)}`
+        : `capture-${stamp}`),
+  );
   const saved = await ctx.apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}`, {
     method: "PUT",
     body: JSON.stringify({
@@ -843,9 +1018,12 @@ export async function cmdCapture(ctx, flags) {
       content: parsed.content,
     }),
   });
-  console.log(
-    `Captured session to context '${slug}' (v${saved.context.version}, ${parsed.messageCount} msgs, ${parsed.redactedCount} secret(s) redacted).`,
-  );
+  if (!quiet) {
+    console.log(
+      `Captured session to context '${slug}' (v${saved.context.version}, ${parsed.messageCount} msgs, ${parsed.redactedCount} secret(s) redacted).`,
+    );
+  }
+  return { slug, saved, parsed };
 }
 
 export async function cmdHistory(ctx, rest) {

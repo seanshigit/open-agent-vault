@@ -1,4 +1,11 @@
 import { sha256Hex } from "../auth";
+import {
+  applyOptionalAiRerank,
+  buildMultiTermLikeClause,
+  hybridCandidateLimit,
+  planHybridSearch,
+  rankHybridCandidates,
+} from "../search";
 import { isFtsAvailable, markFtsUnavailable } from "./schema";
 import {
   type AuditInput,
@@ -15,7 +22,6 @@ import {
   clampLimit,
   mapItemRow,
   normalizeSlug,
-  sanitizeFtsQuery,
   validateTargetPath,
 } from "./types";
 
@@ -47,66 +53,83 @@ export async function listVaultItems(
   const limit = clampLimit(opts.limit);
   const cols = opts.compact ? COMPACT_ITEM_COLUMNS : "*";
 
-  if (opts.query?.trim() && isFtsAvailable(env.VAULT_DB)) {
-    const ftsQuery = sanitizeFtsQuery(opts.query);
-    if (ftsQuery) {
-      try {
-        const ftsCols = opts.compact
-          ? "v.id, v.kind, v.slug, v.title, v.target_path, v.tags, v.sha256, v.size_bytes, v.r2_key, v.source_device, v.version, v.updated_at, v.created_at"
-          : "v.*";
-        const kindClause = opts.kind ? "AND v.kind = ?" : "";
-        const binds: unknown[] = opts.kind ? [ftsQuery, opts.kind, limit] : [ftsQuery, limit];
-        const ftsRes = await env.VAULT_DB.prepare(
-          `SELECT ${ftsCols} FROM vault_items v
-           JOIN vault_items_fts f ON f.item_id = v.id
-           WHERE vault_items_fts MATCH ? ${kindClause}
-           ORDER BY bm25(vault_items_fts) LIMIT ?`,
-        )
-          .bind(...binds)
-          .all<VaultItemRow>();
-        if (ftsRes.results && ftsRes.results.length > 0) {
-          return ftsRes.results.map(mapItemRow);
-        }
-      } catch {
-        markFtsUnavailable(env.VAULT_DB);
+  if (!opts.query?.trim()) {
+    const clauses: string[] = [];
+    const binds: unknown[] = [];
+    if (opts.kind) {
+      clauses.push("kind = ?");
+      binds.push(opts.kind);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    binds.push(limit);
+    const result = await env.VAULT_DB.prepare(
+      `SELECT ${cols} FROM vault_items ${where} ORDER BY updated_at DESC LIMIT ?`,
+    )
+      .bind(...binds)
+      .all<VaultItemRow>();
+    return (result.results ?? []).map(mapItemRow);
+  }
+
+  const plan = planHybridSearch(opts.query, 8);
+  const candidateLimit = hybridCandidateLimit(limit);
+  const rankItems = async (rows: VaultItemRow[], fromFts: boolean): Promise<VaultItemMeta[]> => {
+    const mapped = rows.map(mapItemRow);
+    const scored = rankHybridCandidates(
+      plan,
+      mapped.map((x, idx) => ({
+        item: x,
+        primary: `${x.slug} ${x.title}`,
+        mid: x.tags.join(" "),
+        body: x.preview,
+        updatedAt: x.updatedAt,
+        stableKey: `${x.kind}:${x.slug}`,
+        ftsRankIndex: fromFts ? idx : undefined,
+      })),
+    );
+    const ranked = await applyOptionalAiRerank(env, plan.raw, scored, limit);
+    return opts.compact ? ranked.map((x) => ({ ...x, preview: "" })) : ranked;
+  };
+
+  if (!plan.preferLike && plan.ftsQuery && isFtsAvailable(env.VAULT_DB)) {
+    try {
+      const kindClause = opts.kind ? "AND v.kind = ?" : "";
+      const binds: unknown[] = opts.kind
+        ? [plan.ftsQuery, opts.kind, candidateLimit]
+        : [plan.ftsQuery, candidateLimit];
+      const ftsRes = await env.VAULT_DB.prepare(
+        `SELECT v.* FROM vault_items v
+         JOIN vault_items_fts f ON f.item_id = v.id
+         WHERE vault_items_fts MATCH ? ${kindClause}
+         ORDER BY bm25(vault_items_fts) LIMIT ?`,
+      )
+        .bind(...binds)
+        .all<VaultItemRow>();
+      if (ftsRes.results && ftsRes.results.length > 0) {
+        const ranked = await rankItems(ftsRes.results, true);
+        if (ranked.length > 0) return ranked;
       }
+    } catch {
+      markFtsUnavailable(env.VAULT_DB);
     }
   }
 
   const clauses: string[] = [];
   const binds: unknown[] = [];
-
   if (opts.kind) {
     clauses.push("kind = ?");
     binds.push(opts.kind);
   }
-  if (opts.query && opts.query.trim()) {
-    const like = `%${opts.query.trim()}%`;
-    clauses.push("(slug LIKE ? OR title LIKE ? OR preview LIKE ? OR tags LIKE ?)");
-    binds.push(like, like, like, like);
-  }
-
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  binds.push(limit);
+  const like = buildMultiTermLikeClause(["slug", "title", "preview", "tags"], plan.likeTerms);
+  clauses.push(like.sql);
+  binds.push(...like.binds, candidateLimit);
 
   const result = await env.VAULT_DB.prepare(
-    `SELECT ${cols} FROM vault_items ${where} ORDER BY updated_at DESC LIMIT ?`,
+    `SELECT * FROM vault_items WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC LIMIT ?`,
   )
     .bind(...binds)
     .all<VaultItemRow>();
 
-  const mapped = (result.results ?? []).map(mapItemRow);
-  if (opts.query?.trim()) {
-    const needle = opts.query.trim().toLowerCase();
-    mapped.sort((a, b) => {
-      const score = (x: VaultItemMeta) =>
-        (x.slug.toLowerCase().includes(needle) ? 4 : 0) +
-        (x.title.toLowerCase().includes(needle) ? 3 : 0) +
-        (x.preview.toLowerCase().includes(needle) ? 1 : 0);
-      return score(b) - score(a);
-    });
-  }
-  return mapped;
+  return rankItems(result.results ?? [], false);
 }
 
 async function readR2Blob(env: VaultEnv, row: VaultItemRow): Promise<VaultItemWithContent> {

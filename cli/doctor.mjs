@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { checkCompiledRulesDrift } from "./adapters.mjs";
 import { inspectMcpClients } from "./mcp-installer.mjs";
 import { classifyError, detectSystemProxyUrl } from "./telemetry.mjs";
 import { getDaemonStatus } from "./watch.mjs";
@@ -36,10 +37,11 @@ function probeBinary(bin, args = ["--version"]) {
 }
 
 /**
- * Runs 7 deterministic end-to-end diagnostic checks (< 3s) without ever emitting tokens or passwords.
+ * Runs 8 deterministic end-to-end diagnostic checks (< 3s) without ever emitting tokens or passwords.
  */
 export async function runDoctorChecks(deps = {}) {
   const homeDir = deps.homeDir || os.homedir();
+  const cwd = deps.cwd || process.cwd();
   const env = deps.env || process.env;
   const platform = deps.platform || process.platform;
   const configPath = deps.configPath || path.join(homeDir, ".open-agent-vault.json");
@@ -402,6 +404,77 @@ export async function runDoctorChecks(deps = {}) {
     });
   }
 
+  // 8. Compiled rules drift check (non-critical)
+  const configuredMaster =
+    typeof cfg?.masterRulesPath === "string" && cfg.masterRulesPath.trim()
+      ? cfg.masterRulesPath.trim()
+      : "";
+  const defaultMasterPath = path.join(cwd, "master", "AGENTS.md");
+  const hasDefaultMaster = !configuredMaster && fs.existsSync(defaultMasterPath);
+  const masterSpec = configuredMaster || (hasDefaultMaster ? "master/AGENTS.md" : "");
+
+  if (!masterSpec) {
+    checks.push({
+      id: "rules_drift",
+      critical: false,
+      status: "SKIP",
+      summary: "No masterRulesPath configured and ./master/AGENTS.md not present (optional)",
+    });
+  } else if (/[\x00\r\n]/.test(masterSpec)) {
+    checks.push({
+      id: "rules_drift",
+      critical: false,
+      status: "WARN",
+      summary: "Invalid masterRulesPath in config (contains control characters)",
+      remediation: "Run `oav rules sync --readonly` with a valid master/AGENTS.md path",
+    });
+  } else {
+    const absMaster = masterSpec.startsWith("~/")
+      ? expandHome(masterSpec, homeDir)
+      : path.resolve(cwd, masterSpec);
+    if (!fs.existsSync(absMaster)) {
+      checks.push({
+        id: "rules_drift",
+        critical: false,
+        status: "WARN",
+        summary: `Configured master rules file not found (${masterSpec})`,
+        remediation: "Run `oav rules sync --readonly` after creating master/AGENTS.md",
+      });
+    } else {
+      try {
+        const drift = checkCompiledRulesDrift(masterSpec, { homeDir, cwd });
+        if (drift.inSync) {
+          const allRo = drift.targets.every((t) => t.readonly);
+          checks.push({
+            id: "rules_drift",
+            critical: false,
+            status: "PASS",
+            summary: `All ${drift.targets.length} compiled rule target(s) in sync with ${masterSpec}${allRo ? " (readonly 0444)" : ""}`,
+          });
+        } else {
+          const bad = drift.targets
+            .filter((t) => t.status !== "IN_SYNC")
+            .map((t) => `${t.target}:${t.status}`);
+          checks.push({
+            id: "rules_drift",
+            critical: false,
+            status: "WARN",
+            summary: `Compiled rule drift detected (${bad.join(", ")})`,
+            remediation: "Run `oav rules sync --readonly`",
+          });
+        }
+      } catch (err) {
+        checks.push({
+          id: "rules_drift",
+          critical: false,
+          status: "WARN",
+          summary: `Rules drift check failed: ${err instanceof Error ? err.message : String(err)}`,
+          remediation: "Run `oav rules sync --readonly`",
+        });
+      }
+    }
+  }
+
   const hasCriticalFailure = checks.some((c) => c.critical && c.status === "FAIL");
   return {
     ok: !hasCriticalFailure,
@@ -423,8 +496,10 @@ export function formatDoctorReport(result) {
 
 export async function cmdDoctor(ctx, flags = {}) {
   const homeDir = typeof flags.home === "string" && flags.home.trim() ? path.resolve(flags.home.trim()) : os.homedir();
+  const cwd = typeof flags.cwd === "string" && flags.cwd.trim() ? path.resolve(flags.cwd.trim()) : process.cwd();
   const result = await runDoctorChecks({
     homeDir,
+    cwd,
     discoverLocalAssets: (cfg) => ctx.discoverLocalAssets(cfg),
   });
   if (flags.json) {

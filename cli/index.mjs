@@ -12,18 +12,22 @@ import {
   cmdCapture,
   cmdContext,
   cmdDaemon,
+  cmdDiff,
   cmdDoctor,
   cmdDrive,
   cmdHistory,
+  cmdHooks,
   cmdInsights,
   cmdMcp,
   cmdMemory,
   cmdProject,
+  cmdResolve,
   cmdRevert,
   cmdRules,
   cmdStatus,
   cmdTask,
   cmdToken,
+  cmdUpgrade,
   cmdWatch,
 } from "./commands.mjs";
 import {
@@ -737,6 +741,7 @@ async function cmdPull(flags) {
 const cliCtx = {
   apiRequest,
   apiTextRequest,
+  fetchWithRetry,
   loadConfig,
   saveConfig,
   loadSyncState,
@@ -744,11 +749,13 @@ const cliCtx = {
   expandHome,
   sha256,
   chunkArray,
+  resolveAllowedPullTarget,
   resolveAllowedProjectTarget,
   scanLocalProject,
   discoverLocalAssets,
   cmdPush,
   cmdPushTargeted,
+  cmdProject,
   DEFAULT_RULE_FILES,
   DEFAULT_SKILL_ROOTS,
   PUSH_CHUNK_SIZE,
@@ -760,7 +767,12 @@ export function isLocalOnlyCommand(argv) {
   const [cmd, sub] = positionals;
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || flags.help) return true;
   if (cmd === "daemon") return true;
-  if (cmd === "rules" && (!sub || sub === "compile" || sub === "sync")) return true;
+  if (cmd === "rules" && (!sub || sub === "compile" || sub === "sync" || sub === "drift")) {
+    return true;
+  }
+  if (cmd === "hooks" && (!sub || sub === "install" || sub === "status" || sub === "uninstall")) {
+    return true;
+  }
   if (cmd === "drive" && (!sub || sub === "list" || sub === "detect" || sub === "add" || sub === "remove")) {
     return true;
   }
@@ -826,6 +838,10 @@ async function dispatchCommand(cmd, sub, rest, flags) {
     case "insights": return cmdInsights(cliCtx, flags);
     case "mcp": return cmdMcp(cliCtx, sub || "status", rest, flags);
     case "doctor": return cmdDoctor(cliCtx, flags);
+    case "hooks": return cmdHooks(cliCtx, sub || "status", rest, flags);
+    case "diff": return cmdDiff(cliCtx, [sub, ...rest].filter(Boolean), flags);
+    case "resolve": return cmdResolve(cliCtx, [sub, ...rest].filter(Boolean), flags);
+    case "upgrade": return cmdUpgrade(cliCtx, flags);
     default:
       console.log(HELP_TEXT);
       return null;

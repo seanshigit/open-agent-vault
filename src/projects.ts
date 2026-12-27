@@ -10,6 +10,13 @@ import {
   type VaultEnv,
 } from "./db";
 import { scanForSecrets, type SecretFinding } from "./redaction";
+import {
+  applyOptionalAiRerank,
+  buildMultiTermLikeClause,
+  hybridCandidateLimit,
+  planHybridSearch,
+  rankHybridCandidates,
+} from "./search";
 
 export interface ProjectMeta {
   slug: string;
@@ -541,6 +548,10 @@ export async function searchProjectFiles(
   const q = opts.query.trim();
   if (!q) return [];
 
+  const limit = clampLimit(opts.limit ?? 30);
+  const plan = planHybridSearch(q, 8);
+  const candidateLimit = hybridCandidateLimit(limit);
+
   const clauses: string[] = [];
   const binds: unknown[] = [];
 
@@ -549,10 +560,12 @@ export async function searchProjectFiles(
     binds.push(validateProjectSlug(opts.project));
   }
 
-  const like = `%${q}%`;
-  clauses.push("(rel_path LIKE ? OR symbols LIKE ? OR preview LIKE ? OR language LIKE ?)");
-  binds.push(like, like, like, like);
-  binds.push(clampLimit(opts.limit ?? 30));
+  const like = buildMultiTermLikeClause(
+    ["rel_path", "symbols", "preview", "language"],
+    plan.likeTerms,
+  );
+  clauses.push(like.sql);
+  binds.push(...like.binds, candidateLimit);
 
   const res = await env.VAULT_DB.prepare(
     `SELECT * FROM project_files WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC LIMIT ?`,
@@ -560,17 +573,19 @@ export async function searchProjectFiles(
     .bind(...binds)
     .all<ProjectFileRow>();
 
-  const needle = q.toLowerCase();
   const mapped = (res.results ?? []).map(mapProjectFileRow);
-  // Rank exact symbol / path hits above preview-only hits
-  mapped.sort((a, b) => {
-    const score = (f: ProjectFileMeta) =>
-      (f.symbols.toLowerCase().includes(needle) ? 4 : 0) +
-      (f.relPath.toLowerCase().includes(needle) ? 2 : 0) +
-      (f.preview.toLowerCase().includes(needle) ? 1 : 0);
-    return score(b) - score(a);
-  });
-  return mapped;
+  const scored = rankHybridCandidates(
+    plan,
+    mapped.map((f) => ({
+      item: f,
+      primary: `${f.relPath} ${f.symbols}`,
+      mid: `${f.language} ${f.projectSlug}`,
+      body: f.preview,
+      updatedAt: f.updatedAt,
+      stableKey: `${f.projectSlug}:${f.relPath}`,
+    })),
+  );
+  return applyOptionalAiRerank(env, plan.raw, scored, limit);
 }
 
 export async function deleteProject(

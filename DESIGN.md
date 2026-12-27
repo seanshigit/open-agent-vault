@@ -132,6 +132,17 @@ Strict cool-slate neutral ramp (zero warm/cool gray drift, zero pure `#000000`).
   - Slide-over Drawer (Version History Diff): `min(820px, 92vw)` on desktop, `100vw` full-height sheet on `< 768px`.
   - Confirmation Modal (1-Click Revert, Delete, Token Revoke, `?` Shortcuts): centered `min(480px, 92vw)`, Escape-dismissible, focus-trapped, destructive action clearly separated from Cancel.
 
+### v4 Additions: Demo Sandbox Chrome & Bilingual Search Tokens
+
+- **Demo Mode Semantic Surface (Amber Signal — Clearly Distinct from Admin Cobalt)**:
+  - **Persistent Demo Banner (`#demoBar`, `.dm-bar`)**: Full-width container docked immediately below sticky `<header class="hd">`, surface `rgba(214, 146, 58, 0.14)` over `#111622` (effective `#2D2725`), `1px solid rgba(214, 146, 58, 0.38)` bottom border, `3px solid #D6923A` left stripe. Verified contrast: Chalk Ink `#EDF2FA` **13.08:1** (AAA), Amber Ink `#E5AC5B` **7.27:1** (AAA), Pewter `#9AA8BF` **6.11:1** (AA+).
+  - **Demo Mode Header Pill (`.pl.cw2`)**: Text `DEMO MODE`, `#E5AC5B` ink on `rgba(214, 146, 58, 0.22)` fill (**5.66:1** AA+), `1px solid rgba(214, 146, 58, 0.45)`, `11px` `--font-mono` `600` weight, uppercase. Replaces the live green pulse dot (`.ld`) with a static amber dot (`.ld.ld-dm`, `#D6923A`, no pulse) to indicate offline sandbox state.
+  - **Auth Screen Demo CTA Divider (`.au-sep`)**: `1px solid #242F44` horizontal rule with centered muted label (`#8B9BB4`, `12px`) separating primary `Connect` CTA (`#3B6FD4`) from secondary full-width `Try Live Demo` button (`#171E2E` fill, `1px solid #34435E`, `#EDF2FA` ink, hover `#1E273B`).
+  - **Read-Only Guided Action State (`.dm-ro`)**: Applied alongside `aria-disabled="true"` (WITHOUT native HTML `disabled` attribute so clicks remain interceptable for guided feedback): `opacity: 0.58`, `cursor: pointer`, dashed or muted border (`#2E3B54`), zero hover fill lift. Clicking triggers the Amber Signal guided toast (`.ts.cw2`) with inline link action (`Deploy Vault`, `#6A98E6` underline hover).
+- **Bilingual Hybrid Search Cue (`.bhs`)**:
+  - Compact `20px` height monospace badge (`EN ↔ 中文`) positioned beside the `/` keycap inside search input wrappers (`.ig`) on `≥ 640px` (`hidden` below `640px` to prevent mobile crowding): `#6A98E6` ink on `#080B10` well (**6.80:1** AA+), `1px solid rgba(106, 152, 230, 0.34)`, `4px` radius, `pointer-events: none`.
+  - Zero inline `style="..."` or `onclick=` attributes; all v4 classes live exclusively inside `<style nonce="{{CSP_NONCE}}">`.
+
 ---
 
 ## 6. Responsive Breakpoints (`375px` – `1440px`)

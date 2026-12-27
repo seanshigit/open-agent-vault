@@ -1,8 +1,13 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { detectSystemProxyUrl } from "./telemetry.mjs";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import { syncCompiledRules } from "./adapters.mjs";
+import { scanIdleTranscripts } from "./hooks.mjs";
+import { appendTelemetryEvent, classifyError, detectSystemProxyUrl } from "./telemetry.mjs";
 
 export const LAUNCH_AGENT_LABEL = "com.open-agent-vault.watch";
 
@@ -11,7 +16,13 @@ const IGNORED_WATCH_SEGMENTS = new Set([".git", "node_modules", ".DS_Store", ".w
 function isIgnoredWatchEvent(filename) {
   if (!filename) return false;
   const str = String(filename);
-  if (str.endsWith(".bak") || str.endsWith(".swp") || str.endsWith(".tmp") || str.endsWith("~")) {
+  if (
+    str.endsWith(".bak") ||
+    str.endsWith(".swp") ||
+    str.endsWith(".tmp") ||
+    str.endsWith("~") ||
+    str.includes(".oav-tmp-")
+  ) {
     return true;
   }
   return str.split(/[\\/]/).some((seg) => IGNORED_WATCH_SEGMENTS.has(seg));
@@ -355,10 +366,248 @@ export function getLaunchAgentPath(homeDir = os.homedir()) {
   return path.join(homeDir, "Library", "LaunchAgents", `${LAUNCH_AGENT_LABEL}.plist`);
 }
 
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(String(text || ""), "utf8").digest("hex");
+}
+
+function isContainedInRoot(canonRoot, canonTarget) {
+  if (!canonRoot || !canonTarget) return false;
+  const rel = path.relative(canonRoot, canonTarget);
+  return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Validates `--master-rules` / `cfg.masterRulesPath` (SEC-V4-RULES-04):
+ * rejects control chars, symlink leaf, and any path escaping homeDir and cwd.
+ */
+export function validateMasterRulesPath(rawPath, homeDir = os.homedir(), cwd = process.cwd()) {
+  if (typeof rawPath !== "string" || !rawPath.trim() || /[\x00\r\n]/.test(rawPath)) {
+    throw new Error("Security error: invalid --master-rules path (empty or contains control characters)");
+  }
+  const trimmed = rawPath.trim();
+  const absHome = path.resolve(homeDir);
+  const absCwd = path.resolve(cwd);
+  const absMaster = trimmed.startsWith("~/")
+    ? path.join(absHome, trimmed.slice(2))
+    : path.resolve(absCwd, trimmed);
+
+  let lst = null;
+  try {
+    lst = fs.lstatSync(absMaster);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  if (lst) {
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Security error: refusing symlink master rules file (${absMaster})`);
+    }
+    if (!lst.isFile()) {
+      throw new Error(`Security error: refusing non-regular master rules file (${absMaster})`);
+    }
+  }
+
+  const canonMaster = resolveCanonicalWatchPath(absMaster);
+  const canonHome = resolveCanonicalWatchPath(absHome);
+  const canonCwd = resolveCanonicalWatchPath(absCwd);
+  if (!canonMaster || (!isContainedInRoot(canonHome, canonMaster) && !isContainedInRoot(canonCwd, canonMaster))) {
+    throw new Error(`Security error: master rules path escapes homeDir/cwd (${trimmed})`);
+  }
+
+  return { rawPath: trimmed, absPath: absMaster, canonPath: canonMaster };
+}
+
+/**
+ * Anti-loop controller for `oav watch` master-rule auto-recompile (SEC-V4-RULES-04).
+ * - Drops fs.watch echoes whose canonical path is in `recentCompiledHashes` (unexpired)
+ *   AND whose disk SHA-256 equals the freshly compiled SHA (while still syncing genuine user edits).
+ * - When master rules change, recompiles targets once, records target SHAs for TTL, and replaces
+ *   master in `changedFiles` with recompiled target paths so cloud sync runs in 1 single cycle.
+ */
+export function createMasterRulesRecompileController(opts = {}) {
+  const homeDir = path.resolve(opts.homeDir || os.homedir());
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const readonly = Boolean(opts.readonly);
+  const debounceMs = Number.isFinite(opts.debounceMs) && opts.debounceMs >= 0 ? opts.debounceMs : 3000;
+  const ttlMs = Math.max(debounceMs * 2 + 1500, 4000);
+  const syncFn = typeof opts.syncFn === "function" ? opts.syncFn : syncCompiledRules;
+  const nowFn = typeof opts.nowFn === "function" ? opts.nowFn : () => Date.now();
+  const validated = opts.masterPath ? validateMasterRulesPath(opts.masterPath, homeDir, cwd) : null;
+  const recentCompiledHashes = new Map();
+
+  function resolveFileAbs(raw) {
+    const str = String(raw || "");
+    if (str.startsWith("~/")) return path.join(homeDir, str.slice(2));
+    return path.resolve(cwd, str);
+  }
+
+  function processBatch(changedFiles) {
+    const now = nowFn();
+    for (const [k, entry] of recentCompiledHashes.entries()) {
+      if (entry.expiresAt <= now) recentCompiledHashes.delete(k);
+    }
+
+    const remaining = [];
+    let suppressedCount = 0;
+    let masterTouched = false;
+
+    for (const rawFile of changedFiles || []) {
+      if (!rawFile) continue;
+      const abs = resolveFileAbs(rawFile);
+      const canon = resolveCanonicalWatchPath(abs);
+
+      if (canon && recentCompiledHashes.has(canon)) {
+        const rec = recentCompiledHashes.get(canon);
+        if (rec && rec.expiresAt > now) {
+          try {
+            const lst = fs.lstatSync(abs);
+            if (!lst.isSymbolicLink() && lst.isFile()) {
+              const diskSha = sha256Hex(fs.readFileSync(abs, "utf8"));
+              if (diskSha === rec.sha) {
+                suppressedCount += 1;
+                continue;
+              }
+            }
+          } catch {
+            // Fall through to let downstream handle deleted/unreadable files
+          }
+        }
+      }
+
+      if (validated && canon && canon === validated.canonPath) {
+        masterTouched = true;
+        continue;
+      }
+
+      remaining.push(rawFile);
+    }
+
+    if (!masterTouched || !validated) {
+      return {
+        recompiled: false,
+        recompileResult: null,
+        recompileDurationMs: 0,
+        filesToSync: remaining,
+        suppressedCount,
+      };
+    }
+
+    const t0 = performance.now();
+    const recompileResult = syncFn(validated.rawPath, {
+      homeDir,
+      cwd,
+      readonly,
+    });
+    const recompileDurationMs = performance.now() - t0;
+
+    const syncedSet = new Set(remaining);
+    for (const target of recompileResult?.targets || []) {
+      if (!target?.path) continue;
+      const canonTarget = resolveCanonicalWatchPath(target.path);
+      const targetSha = target.sha256 || sha256Hex(target.content || "");
+      if (canonTarget) {
+        recentCompiledHashes.set(canonTarget, { sha: targetSha, expiresAt: nowFn() + ttlMs });
+      }
+      syncedSet.add(target.path);
+    }
+
+    return {
+      recompiled: true,
+      recompileResult,
+      recompileDurationMs,
+      filesToSync: Array.from(syncedSet),
+      suppressedCount,
+    };
+  }
+
+  return {
+    master: validated,
+    ttlMs,
+    recentCompiledHashes,
+    processBatch,
+  };
+}
+
+/**
+ * Passive `--auto-capture` scan runner for `oav watch`.
+ * Scans idle transcripts via `scanIdleTranscripts`, pushes new/updated redacted contexts,
+ * atomically persists `state.__capturedTranscripts`, and records `watch auto-capture` telemetry.
+ */
+export async function runAutoCaptureScan(ctx, cfg, opts = {}) {
+  const homeDir = opts.homeDir || ctx?.homeDir || os.homedir();
+  const state = opts.state || ctx.loadSyncState();
+  const telemetryOpts = opts.telemetryOpts || {};
+  const scanFn = typeof opts.scanFn === "function" ? opts.scanFn : scanIdleTranscripts;
+  const candidates = scanFn(homeDir, state, opts);
+
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return { captured: 0, failed: 0, slugs: [] };
+  }
+
+  state.__capturedTranscripts = state.__capturedTranscripts || {};
+  let captured = 0;
+  let failed = 0;
+  const slugs = [];
+
+  for (const item of candidates) {
+    const t0 = performance.now();
+    try {
+      await ctx.apiRequest(cfg, `/api/contexts/${encodeURIComponent(item.slug)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          title: item.parsed.title,
+          summary: item.parsed.summary,
+          project: "",
+          sourceAgent: item.agent,
+          content: item.parsed.content,
+        }),
+      });
+      const freshState = opts.state || ctx.loadSyncState();
+      freshState.__capturedTranscripts = freshState.__capturedTranscripts || {};
+      freshState.__capturedTranscripts[item.path] = {
+        mtimeMs: item.mtimeMs,
+        sha256: item.sha256,
+        slug: item.slug,
+        capturedAt: new Date().toISOString(),
+      };
+      ctx.saveSyncState(freshState);
+      captured += 1;
+      slugs.push(item.slug);
+      appendTelemetryEvent(
+        {
+          cmd: "watch",
+          sub: "auto-capture",
+          durationMs: performance.now() - t0,
+          ok: true,
+          proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+        },
+        telemetryOpts,
+      );
+    } catch (err) {
+      failed += 1;
+      appendTelemetryEvent(
+        {
+          cmd: "watch",
+          sub: "auto-capture",
+          durationMs: performance.now() - t0,
+          ok: false,
+          errorCategory: classifyError(err),
+          proxyActive: process.env.NODE_USE_ENV_PROXY === "1",
+        },
+        telemetryOpts,
+      );
+      console.warn(
+        `[watch] Auto-capture warning (${item.slug}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return { captured, failed, slugs };
+}
+
 export function generateLaunchAgentPlist(opts = {}) {
   const homeDir = opts.homeDir || os.homedir();
   const nodeBin = opts.nodeBin || process.execPath;
-  const cliPath = opts.cliPath || path.resolve(new URL("./index.mjs", import.meta.url).pathname);
+  const cliPath = opts.cliPath || path.resolve(fileURLToPath(new URL("./index.mjs", import.meta.url)));
   const debounceMs = Number.isFinite(opts.debounceMs) ? opts.debounceMs : 3000;
   const logDir = path.join(homeDir, ".open-agent-vault-logs");
   const logPath = opts.logPath || path.join(logDir, "watch.log");
@@ -369,6 +618,10 @@ export function generateLaunchAgentPlist(opts = {}) {
   const args = [nodeBin, cliPath, "watch", "--debounce", String(debounceMs)];
   if (autoMirror) {
     args.push("--auto-mirror", autoMirror);
+  }
+  // SEC-V4-HOOKS-05: literal boolean flag only — zero user-supplied string interpolation
+  if (Boolean(opts.autoCapture)) {
+    args.push("--auto-capture");
   }
   const envVars = {
     HOME: homeDir,

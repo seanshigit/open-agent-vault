@@ -530,7 +530,8 @@ describe("v3 CLI: Doctor, Safe Telemetry, Insights Merge & BASE-06 429 Fix", () 
 
       expect(result.ok).toBe(true);
       expect(result.hasCriticalFailure).toBe(false);
-      expect(result.checks).toHaveLength(7);
+      expect(result.checks).toHaveLength(8);
+      expect(result.checks.find((c: { id: string }) => c.id === "rules_drift")?.status).toBe("SKIP");
       expect(result.checks.find((c: { id: string }) => c.id === "config")?.status).toBe("WARN");
       expect(result.checks.find((c: { id: string }) => c.id === "mcp_clients")?.status).toBe("PASS");
 

@@ -19,9 +19,9 @@ export const SAFE_SUBCOMMANDS = {
   status: [],
   push: [],
   pull: [],
-  watch: ["sync"],
+  watch: ["sync", "auto-capture", "rules-recompile"],
   daemon: ["install", "uninstall", "status"],
-  rules: ["compile", "sync"],
+  rules: ["compile", "sync", "drift"],
   capture: [],
   history: [],
   revert: [],
@@ -35,6 +35,10 @@ export const SAFE_SUBCOMMANDS = {
   insights: [],
   mcp: ["install", "status", "uninstall"],
   doctor: [],
+  hooks: ["install", "status", "uninstall", "run"],
+  diff: [],
+  resolve: [],
+  upgrade: [],
 };
 
 const VALID_MODES = new Set(["fast", "full", "noop"]);
@@ -522,7 +526,8 @@ export function buildInsightsData({
       severity: "medium",
       code: "SYNC_CONFLICT_FRICTION",
       evidence: `${errorCounts.http_409_conflict} optimistic-concurrency conflict(s) (HTTP 409).`,
-      recommendation: "Run `oav pull` before pushing or install `oav daemon install`.",
+      recommendation:
+        "Inspect with `oav diff` and resolve safely via `oav resolve <kind> <slug> --keep merge`.",
     });
   }
 

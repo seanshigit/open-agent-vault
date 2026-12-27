@@ -1,3 +1,10 @@
+import {
+  applyOptionalAiRerank,
+  buildMultiTermLikeClause,
+  hybridCandidateLimit,
+  planHybridSearch,
+  rankHybridCandidates,
+} from "../search";
 import { isFtsAvailable, markFtsUnavailable } from "./schema";
 import {
   type AuditInput,
@@ -14,7 +21,6 @@ import {
   clampLimit,
   mapMemoryRow,
   mapTaskRow,
-  sanitizeFtsQuery,
   validateTaskId,
 } from "./types";
 
@@ -24,54 +30,82 @@ export async function listMemories(
 ): Promise<MemoryRecord[]> {
   const limit = clampLimit(opts.limit);
 
-  if (opts.query?.trim() && isFtsAvailable(env.VAULT_DB)) {
-    const ftsQuery = sanitizeFtsQuery(opts.query);
-    if (ftsQuery) {
-      try {
-        const catClause = opts.category?.trim() ? "AND m.category = ?" : "";
-        const binds: unknown[] = opts.category?.trim()
-          ? [ftsQuery, opts.category.trim(), limit]
-          : [ftsQuery, limit];
-        const ftsRes = await env.VAULT_DB.prepare(
-          `SELECT m.* FROM memories m
-           JOIN memories_fts f ON f.mem_id = m.id
-           WHERE memories_fts MATCH ? ${catClause}
-           ORDER BY bm25(memories_fts) LIMIT ?`,
-        )
-          .bind(...binds)
-          .all<MemoryRow>();
-        if (ftsRes.results && ftsRes.results.length > 0) {
-          return ftsRes.results.map(mapMemoryRow);
-        }
-      } catch {
-        markFtsUnavailable(env.VAULT_DB);
+  if (!opts.query?.trim()) {
+    const clauses: string[] = [];
+    const binds: unknown[] = [];
+    if (opts.category?.trim()) {
+      clauses.push("category = ?");
+      binds.push(opts.category.trim());
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    binds.push(limit);
+    const result = await env.VAULT_DB.prepare(
+      `SELECT * FROM memories ${where} ORDER BY importance DESC, updated_at DESC LIMIT ?`,
+    )
+      .bind(...binds)
+      .all<MemoryRow>();
+    return (result.results ?? []).map(mapMemoryRow);
+  }
+
+  const plan = planHybridSearch(opts.query, 8);
+  const candidateLimit = hybridCandidateLimit(limit);
+  const rankMemories = async (rows: MemoryRow[], fromFts: boolean): Promise<MemoryRecord[]> => {
+    const mapped = rows.map(mapMemoryRow);
+    const scored = rankHybridCandidates(
+      plan,
+      mapped.map((x, idx) => ({
+        item: x,
+        primary: x.category,
+        mid: x.tags.join(" "),
+        body: x.content,
+        updatedAt: x.updatedAt,
+        stableKey: x.id,
+        ftsRankIndex: fromFts ? idx : undefined,
+      })),
+    );
+    return applyOptionalAiRerank(env, plan.raw, scored, limit);
+  };
+
+  if (!plan.preferLike && plan.ftsQuery && isFtsAvailable(env.VAULT_DB)) {
+    try {
+      const catClause = opts.category?.trim() ? "AND m.category = ?" : "";
+      const binds: unknown[] = opts.category?.trim()
+        ? [plan.ftsQuery, opts.category.trim(), candidateLimit]
+        : [plan.ftsQuery, candidateLimit];
+      const ftsRes = await env.VAULT_DB.prepare(
+        `SELECT m.* FROM memories m
+         JOIN memories_fts f ON f.mem_id = m.id
+         WHERE memories_fts MATCH ? ${catClause}
+         ORDER BY bm25(memories_fts) LIMIT ?`,
+      )
+        .bind(...binds)
+        .all<MemoryRow>();
+      if (ftsRes.results && ftsRes.results.length > 0) {
+        const ranked = await rankMemories(ftsRes.results, true);
+        if (ranked.length > 0) return ranked;
       }
+    } catch {
+      markFtsUnavailable(env.VAULT_DB);
     }
   }
 
   const clauses: string[] = [];
   const binds: unknown[] = [];
-
-  if (opts.category && opts.category.trim()) {
+  if (opts.category?.trim()) {
     clauses.push("category = ?");
     binds.push(opts.category.trim());
   }
-  if (opts.query && opts.query.trim()) {
-    const like = `%${opts.query.trim()}%`;
-    clauses.push("(content LIKE ? OR tags LIKE ? OR category LIKE ?)");
-    binds.push(like, like, like);
-  }
-
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  binds.push(limit);
+  const like = buildMultiTermLikeClause(["content", "tags", "category"], plan.likeTerms);
+  clauses.push(like.sql);
+  binds.push(...like.binds, candidateLimit);
 
   const result = await env.VAULT_DB.prepare(
-    `SELECT * FROM memories ${where} ORDER BY importance DESC, updated_at DESC LIMIT ?`,
+    `SELECT * FROM memories WHERE ${clauses.join(" AND ")} ORDER BY importance DESC, updated_at DESC LIMIT ?`,
   )
     .bind(...binds)
     .all<MemoryRow>();
 
-  return (result.results ?? []).map(mapMemoryRow);
+  return rankMemories(result.results ?? [], false);
 }
 
 export async function createMemory(

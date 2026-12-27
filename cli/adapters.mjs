@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,10 +12,43 @@ export const DEFAULT_TARGET_PATHS = {
   cursor: ".cursor/rules/open-agent-vault.mdc",
 };
 
+export const MAX_TRANSCRIPT_READ_BYTES = 2 * 1024 * 1024;
+
 const TARGET_BLOCK_RE = /<!--\s*target:\s*([a-zA-Z0-9_,|\s-]+?)\s*-->([\s\S]*?)<!--\s*\/target\s*-->/gi;
 
-const SECRET_RULES = [
-  { name: "Private Key Block", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g },
+const ALLOW_SECRET_RE = /\boav:allow-secret\b/;
+const PEM_LINE_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+const KNOWN_SECRET_PREFIX_RE =
+  /^(?:sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|AKIA|AIza|xox[baprs]-|oav_)/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PURE_HEX_HASH_RE = /^(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128})$/i;
+const REPEATED_CHAR_RE = /^(.)\1{15,}$/;
+const ANGLE_PLACEHOLDER_RE = /^<[^>]{2,64}>$/;
+const PLACEHOLDER_STEM_RE =
+  /^(?:your[_-]|replace[_-]?me|example[_-]|placeholder|dummy[_-]|changeme|change[_-]?me|sample[_-]|fake[_-]|test[_-]?token|todo[_-]|insert[_-]?here)|(?:[_-](?:here|placeholder|example|dummy|sample|fake))$/i;
+
+/**
+ * Exact Rule #10 exemption predicate (100% parity with src/redaction.ts).
+ * NEVER exempts values beginning with known secret prefixes.
+ */
+export function isExemptGenericSecretValue(val) {
+  if (typeof val !== "string" || !val || KNOWN_SECRET_PREFIX_RE.test(val)) {
+    return false;
+  }
+  return (
+    UUID_RE.test(val) ||
+    PURE_HEX_HASH_RE.test(val) ||
+    REPEATED_CHAR_RE.test(val) ||
+    ANGLE_PLACEHOLDER_RE.test(val) ||
+    PLACEHOLDER_STEM_RE.test(val)
+  );
+}
+
+const HIGH_CONFIDENCE_RULES = [
+  { name: "Open Agent Vault Token", pattern: /\boav_[A-Za-z0-9_-]{24,}\b/g },
   { name: "OpenAI / Stripe Key", pattern: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g },
   { name: "Anthropic API Key", pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
   { name: "GitHub Token", pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g },
@@ -22,21 +56,211 @@ const SECRET_RULES = [
   { name: "AWS Access Key", pattern: /\bAKIA[0-9A-Z]{16}\b/g },
   { name: "Google API Key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g },
   { name: "Slack Token", pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g },
-  {
-    name: "Hardcoded Secret Assignment",
-    pattern: /\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["'][A-Za-z0-9_\-.+/]{16,}["']/gi,
-  },
 ];
+
+// During in-place redaction, match specific `sk-ant-` before broader `sk-`
+const REDACT_HIGH_CONFIDENCE_RULES = [
+  HIGH_CONFIDENCE_RULES[0],
+  HIGH_CONFIDENCE_RULES[2],
+  HIGH_CONFIDENCE_RULES[1],
+  ...HIGH_CONFIDENCE_RULES.slice(3),
+];
+
+const GENERIC_ASSIGNMENT_RULE = {
+  name: "Hardcoded Secret Assignment",
+  pattern:
+    /\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*(["'])([A-Za-z0-9_\-.+/=<>]{16,})\1/gi,
+};
+
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(String(text || ""), "utf8").digest("hex");
+}
 
 function expandHome(p, homeDir = os.homedir(), cwd = process.cwd()) {
   if (p.startsWith("~/")) return path.join(homeDir, p.slice(2));
   return path.resolve(cwd, p);
 }
 
+function resolveCanonicalPath(targetAbs) {
+  const parts = [];
+  let cur = path.resolve(targetAbs);
+  while (true) {
+    try {
+      fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        const parent = path.dirname(cur);
+        if (parent === cur) return path.resolve(targetAbs);
+        parts.push(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      return null;
+    }
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function sanitizeMasterLabel(rawLabel) {
+  let label = String(rawLabel ?? "").replace(/[\x00-\x1f\x7f]/g, " ");
+  while (label.includes("-->")) {
+    label = label.replace(/-->/g, "");
+  }
+  label = label.replace(/\s+/g, " ").trim().slice(0, 160);
+  return label || "master/AGENTS.md";
+}
+
+function deriveMasterLabel(masterPath, absMaster, cwd, opts = {}) {
+  if (typeof opts.masterLabel === "string" && opts.masterLabel.trim()) {
+    return sanitizeMasterLabel(opts.masterLabel);
+  }
+  if (typeof masterPath === "string" && masterPath.startsWith("~/")) {
+    return sanitizeMasterLabel(masterPath);
+  }
+  const rel = path.relative(path.resolve(cwd), path.resolve(absMaster));
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return sanitizeMasterLabel(rel.split(path.sep).join("/"));
+  }
+  return sanitizeMasterLabel(path.basename(absMaster));
+}
+
+function buildGeneratedBanner(masterMarkdown, masterLabel) {
+  const safeLabel = sanitizeMasterLabel(masterLabel);
+  const shortSha = sha256Hex(masterMarkdown).slice(0, 12);
+  return `<!-- GENERATED BY OAV FROM ${safeLabel} (master_sha256:${shortSha}) — DO NOT EDIT DIRECTLY. Edit master rules and run 'oav rules sync'. -->`;
+}
+
+function resolveRuleDestination(destSpec, homeDir, cwd) {
+  if (typeof destSpec !== "string" || !destSpec.trim() || /[\x00\r\n]/.test(destSpec)) {
+    throw new Error(`Security error: invalid rule target path (${String(destSpec)})`);
+  }
+  const absDest = expandHome(destSpec, homeDir, cwd);
+  const canonDest = resolveCanonicalPath(absDest);
+  if (!canonDest) {
+    throw new Error(`Security error: unable to resolve canonical target path (${absDest})`);
+  }
+
+  let unresolvedRoot = null;
+  let allowedRoot = null;
+  if (destSpec.startsWith("~/")) {
+    unresolvedRoot = path.resolve(homeDir);
+    allowedRoot = resolveCanonicalPath(unresolvedRoot);
+  } else if (!path.isAbsolute(destSpec)) {
+    unresolvedRoot = path.resolve(cwd);
+    allowedRoot = resolveCanonicalPath(unresolvedRoot);
+  }
+
+  if (allowedRoot) {
+    const relUnresolved = path.relative(unresolvedRoot, absDest);
+    if (!relUnresolved || relUnresolved.startsWith("..") || path.isAbsolute(relUnresolved)) {
+      throw new Error(
+        `Security error: rule target escapes allowed root (${destSpec} -> ${absDest})`,
+      );
+    }
+
+    let cur = unresolvedRoot;
+    for (const seg of relUnresolved.split(path.sep).filter(Boolean)) {
+      cur = path.join(cur, seg);
+      let lst;
+      try {
+        lst = fs.lstatSync(cur);
+      } catch (err) {
+        if (err && err.code === "ENOENT") break;
+        throw err;
+      }
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Security error: refusing symlink along rule target path (${cur})`);
+      }
+    }
+
+    const rel = path.relative(allowedRoot, canonDest);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(
+        `Security error: rule target escapes allowed root (${destSpec} -> ${canonDest})`,
+      );
+    }
+  }
+
+  return { absDest, canonDest };
+}
+
+function assertRegularOrMissing(filePath, label) {
+  let lst;
+  try {
+    lst = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Security error: refusing symlink ${label} (${filePath})`);
+  }
+  if (!lst.isFile()) {
+    throw new Error(`Security error: refusing non-regular ${label} (${filePath})`);
+  }
+  return lst;
+}
+
+function writeRuleFileAtomically(absDest, content, readonly) {
+  const existingStat = assertRegularOrMissing(absDest, "rule target");
+
+  const dir = path.dirname(absDest);
+  fs.mkdirSync(dir, { recursive: true });
+  const dirStat = fs.lstatSync(dir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Security error: refusing symlink or non-directory parent (${dir})`);
+  }
+
+  const targetMode = readonly ? 0o444 : 0o644;
+  const tmpPath = `${absDest}.oav-tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: targetMode });
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(tmpPath, targetMode);
+      } catch {
+        // ignore on non-POSIX filesystems
+      }
+    }
+    try {
+      fs.renameSync(tmpPath, absDest);
+    } catch (err) {
+      if (existingStat && err && (err.code === "EACCES" || err.code === "EPERM")) {
+        const recheck = assertRegularOrMissing(absDest, "rule target");
+        if (!recheck) throw err;
+        fs.chmodSync(absDest, 0o644);
+        fs.renameSync(tmpPath, absDest);
+        if (process.platform !== "win32") {
+          try {
+            fs.chmodSync(absDest, targetMode);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        throw err;
+      }
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
 /**
  * Compiles a single master AGENTS.md containing optional
  * `<!-- target: codex|antigravity|claude|cursor -->...<!-- /target -->` blocks
- * into a target-specific rule file. Adds Cursor `.mdc` YAML frontmatter for `cursor`.
+ * into a target-specific rule file with sanitized generated banner.
+ * For `cursor` (.mdc), places the banner immediately AFTER closing `---` YAML frontmatter.
  */
 export function compileRulesForTarget(masterMarkdown, target, opts = {}) {
   const normalizedTarget = String(target || "").trim().toLowerCase();
@@ -44,38 +268,48 @@ export function compileRulesForTarget(masterMarkdown, target, opts = {}) {
     throw new Error(`Unsupported rules target '${target}'. Valid: ${SUPPORTED_TARGETS.join(", ")}`);
   }
 
-  const compiled = String(masterMarkdown || "").replace(
-    TARGET_BLOCK_RE,
-    (_full, rawTargets, inner) => {
-      const targets = rawTargets
-        .split(/[,|\s]+/)
-        .map((t) => t.trim().toLowerCase())
-        .filter(Boolean);
-      return targets.includes(normalizedTarget) ? inner.trim() : "";
-    },
-  );
+  const rawMaster = String(masterMarkdown || "");
+  const banner = buildGeneratedBanner(rawMaster, opts.masterLabel || "master/AGENTS.md");
+
+  const compiled = rawMaster.replace(TARGET_BLOCK_RE, (_full, rawTargets, inner) => {
+    const targets = rawTargets
+      .split(/[,|\s]+/)
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    return targets.includes(normalizedTarget) ? inner.trim() : "";
+  });
 
   const cleaned = compiled
     .replace(/\r\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  if (normalizedTarget === "cursor" && !cleaned.startsWith("---\n")) {
-    const desc = opts.description || "Open Agent Vault compiled rules";
-    const globs = opts.globs ?? "";
-    const alwaysApply = opts.alwaysApply ?? true;
-    const frontmatter = [
-      "---",
-      `description: ${desc}`,
-      `globs: ${globs}`,
-      `alwaysApply: ${alwaysApply ? "true" : "false"}`,
-      "---",
-      "",
-    ].join("\n");
-    return `${frontmatter}${cleaned}\n`;
+  if (normalizedTarget === "cursor") {
+    if (!cleaned.startsWith("---\n")) {
+      const desc = opts.description || "Open Agent Vault compiled rules";
+      const globs = opts.globs ?? "";
+      const alwaysApply = opts.alwaysApply ?? true;
+      const frontmatter = [
+        "---",
+        `description: ${desc}`,
+        `globs: ${globs}`,
+        `alwaysApply: ${alwaysApply ? "true" : "false"}`,
+        "---",
+      ].join("\n");
+      return cleaned ? `${frontmatter}\n${banner}\n\n${cleaned}\n` : `${frontmatter}\n${banner}\n`;
+    }
+
+    const closeMatch = /\n---(?:\n|$)/.exec(cleaned.slice(3));
+    if (closeMatch) {
+      const closeEnd = 3 + closeMatch.index + 4; // includes "\n---"
+      const fmBlock = cleaned.slice(0, closeEnd);
+      const restBody = cleaned.slice(closeEnd).replace(/^\n+/, "");
+      return restBody ? `${fmBlock}\n${banner}\n\n${restBody}\n` : `${fmBlock}\n${banner}\n`;
+    }
+    return `${cleaned}\n${banner}\n`;
   }
 
-  return `${cleaned}\n`;
+  return cleaned ? `${banner}\n\n${cleaned}\n` : `${banner}\n`;
 }
 
 export function compileAllTargets(masterMarkdown, targets = SUPPORTED_TARGETS, opts = {}) {
@@ -86,76 +320,282 @@ export function compileAllTargets(masterMarkdown, targets = SUPPORTED_TARGETS, o
   return out;
 }
 
+export const compileAllRules = compileAllTargets;
+
 export function syncCompiledRules(masterPath, opts = {}) {
-  const homeDir = opts.homeDir || os.homedir();
-  const cwd = opts.cwd || process.cwd();
+  const homeDir = path.resolve(opts.homeDir || os.homedir());
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const readonly = Boolean(opts.readonly);
   const absMaster = expandHome(masterPath, homeDir, cwd);
-  if (!fs.existsSync(absMaster)) {
+  const masterStat = assertRegularOrMissing(absMaster, "master rules file");
+  if (!masterStat) {
     throw new Error(`Master rules file not found: ${absMaster}`);
   }
 
   const masterMarkdown = fs.readFileSync(absMaster, "utf8");
+  const masterSha256 = sha256Hex(masterMarkdown);
+  const masterLabel = deriveMasterLabel(masterPath, absMaster, cwd, opts);
   const targets = opts.targets || SUPPORTED_TARGETS;
   const targetPaths = { ...DEFAULT_TARGET_PATHS, ...(opts.targetPaths || {}) };
-  const compiled = compileAllTargets(masterMarkdown, targets, opts);
+  const compiled = compileAllTargets(masterMarkdown, targets, { ...opts, masterLabel });
 
   const results = [];
   for (const target of targets) {
     const destSpec = targetPaths[target];
     if (!destSpec) continue;
-    const absDest = expandHome(destSpec, homeDir, cwd);
+    const { absDest } = resolveRuleDestination(destSpec, homeDir, cwd);
+    assertRegularOrMissing(absDest, "rule target");
     const content = compiled[target];
     if (!opts.dryRun) {
-      fs.mkdirSync(path.dirname(absDest), { recursive: true });
-      fs.writeFileSync(absDest, content, "utf8");
+      writeRuleFileAtomically(absDest, content, readonly);
     }
     results.push({
       target,
       path: absDest,
       bytes: Buffer.byteLength(content, "utf8"),
+      sha256: sha256Hex(content),
+      readonly,
       content,
     });
   }
 
-  return { masterPath: absMaster, targets: results };
+  return { masterPath: absMaster, masterSha256, readonly, targets: results };
 }
 
 /**
- * Scans text for credential patterns (mirrors src/redaction.ts without cross-boundary imports).
+ * Compiles master rules in memory and checks each target on disk for drift, missing files,
+ * read-only mode, or symlink security violations without mutating the filesystem.
+ */
+export function checkCompiledRulesDrift(masterPath, opts = {}) {
+  const homeDir = path.resolve(opts.homeDir || os.homedir());
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const absMaster = expandHome(masterPath, homeDir, cwd);
+  const masterStat = assertRegularOrMissing(absMaster, "master rules file");
+  if (!masterStat) {
+    throw new Error(`Master rules file not found: ${absMaster}`);
+  }
+
+  const masterMarkdown = fs.readFileSync(absMaster, "utf8");
+  const masterSha256 = sha256Hex(masterMarkdown);
+  const masterLabel = deriveMasterLabel(masterPath, absMaster, cwd, opts);
+  const targets = opts.targets || SUPPORTED_TARGETS;
+  const targetPaths = { ...DEFAULT_TARGET_PATHS, ...(opts.targetPaths || {}) };
+  const compiled = compileAllTargets(masterMarkdown, targets, { ...opts, masterLabel });
+
+  const targetReports = [];
+  for (const target of targets) {
+    const destSpec = targetPaths[target];
+    if (!destSpec) continue;
+    const expectedContent = compiled[target];
+    const expectedSha256 = sha256Hex(expectedContent);
+
+    let absDest;
+    try {
+      ({ absDest } = resolveRuleDestination(destSpec, homeDir, cwd));
+    } catch {
+      targetReports.push({
+        target,
+        path: expandHome(destSpec, homeDir, cwd),
+        status: "SYMLINK_REFUSED",
+        readonly: false,
+        diskSha256: null,
+        expectedSha256,
+      });
+      continue;
+    }
+
+    let lst;
+    try {
+      lst = fs.lstatSync(absDest);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        targetReports.push({
+          target,
+          path: absDest,
+          status: "MISSING",
+          readonly: false,
+          diskSha256: null,
+          expectedSha256,
+        });
+        continue;
+      }
+      throw err;
+    }
+
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      targetReports.push({
+        target,
+        path: absDest,
+        status: "SYMLINK_REFUSED",
+        readonly: false,
+        diskSha256: null,
+        expectedSha256,
+      });
+      continue;
+    }
+
+    const diskContent = fs.readFileSync(absDest, "utf8");
+    const diskSha256 = sha256Hex(diskContent);
+    const readonly = process.platform !== "win32" ? (lst.mode & 0o222) === 0 : false;
+    targetReports.push({
+      target,
+      path: absDest,
+      status: diskSha256 === expectedSha256 ? "IN_SYNC" : "DRIFTED",
+      readonly,
+      diskSha256,
+      expectedSha256,
+    });
+  }
+
+  const inSync = targetReports.length > 0 && targetReports.every((t) => t.status === "IN_SYNC");
+  return {
+    masterPath: absMaster,
+    masterSha256,
+    inSync,
+    targets: targetReports,
+  };
+}
+
+function maskSnippet(raw) {
+  return raw.length > 10 ? `${raw.slice(0, 4)}...${raw.slice(-4)}` : "***";
+}
+
+/**
+ * Scans text for all 10 credential rules (100% parity with src/redaction.ts):
+ * - Rule #1 (Private Key Block) is NEVER suppressed by `oav:allow-secret`.
+ * - Rules #2-#9 (provider tokens, incl. `oav_*`) are NEVER exempted by UUID/hex/placeholder.
+ * - Rule #10 iterates ALL matches per line (matchAll) and applies `isExemptGenericSecretValue` per value.
+ * - Case-sensitive single-line `oav:allow-secret` suppresses Rules #2-#10 on THAT single line only.
  */
 export function scanLocalSecrets(content) {
   const findings = [];
   const lines = String(content || "").split(/\r?\n/);
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] || "";
-    for (const rule of SECRET_RULES) {
-      rule.pattern.lastIndex = 0;
-      const match = rule.pattern.exec(line);
-      if (match) {
-        const raw = match[0];
-        const masked = raw.length > 10 ? `${raw.slice(0, 4)}...${raw.slice(-4)}` : "***";
-        findings.push({ rule: rule.name, line: i + 1, snippet: masked });
+
+    // Rule #1: Private Key Block — NEVER suppressed by oav:allow-secret
+    for (const match of line.matchAll(PEM_LINE_RE)) {
+      findings.push({
+        rule: "Private Key Block",
+        line: i + 1,
+        snippet: maskSnippet(match[0]),
+      });
+    }
+
+    if (ALLOW_SECRET_RE.test(line)) {
+      continue;
+    }
+
+    // Rules #2-#9: High-confidence provider tokens
+    for (const rule of HIGH_CONFIDENCE_RULES) {
+      for (const match of line.matchAll(rule.pattern)) {
+        findings.push({
+          rule: rule.name,
+          line: i + 1,
+          snippet: maskSnippet(match[0]),
+        });
       }
     }
+
+    // Rule #10: Hardcoded Secret Assignment (all matches per line, value-level exemption)
+    for (const match of line.matchAll(GENERIC_ASSIGNMENT_RULE.pattern)) {
+      const value = match[2] || "";
+      if (isExemptGenericSecretValue(value)) continue;
+      findings.push({
+        rule: GENERIC_ASSIGNMENT_RULE.name,
+        line: i + 1,
+        snippet: maskSnippet(match[0]),
+      });
+    }
   }
+
   return findings;
 }
 
+export const scanSecrets = scanLocalSecrets;
+export const scanForSecrets = scanLocalSecrets;
+
 /**
- * Redacts detected secrets in-place so captured transcripts are safe to persist to cloud contexts.
+ * Redacts detected secrets in-place so captured transcripts and hook summaries are safe to persist.
+ * - Unconditionally redacts multi-line PEM Private Key blocks FIRST (never suppressed by oav:allow-secret).
+ * - Processes remaining text line-by-line so `oav:allow-secret` is strictly single-line
+ *   and exempt Rule #10 values (UUID/hex/placeholders) are preserved verbatim.
  */
 export function redactSecrets(content) {
-  const findings = scanLocalSecrets(content);
-  let redacted = String(content || "");
+  const text = String(content || "");
+  const findings = scanLocalSecrets(text);
   let count = 0;
-  for (const rule of SECRET_RULES) {
-    rule.pattern.lastIndex = 0;
-    redacted = redacted.replace(rule.pattern, () => {
+
+  // Step 1: Unconditionally redact multi-line & single-line PEM blocks first
+  const afterPem = text.replace(PEM_BLOCK_RE, () => {
+    count += 1;
+    return "[REDACTED:Private Key Block]";
+  });
+
+  // Step 2: Process remaining content line-by-line preserving original line endings
+  const parts = afterPem.split(/(\r?\n)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    let line = parts[i];
+    if (!line || ALLOW_SECRET_RE.test(line)) continue;
+
+    for (const rule of REDACT_HIGH_CONFIDENCE_RULES) {
+      line = line.replace(rule.pattern, () => {
+        count += 1;
+        return `[REDACTED:${rule.name}]`;
+      });
+    }
+
+    line = line.replace(GENERIC_ASSIGNMENT_RULE.pattern, (full, _quote, val) => {
+      if (isExemptGenericSecretValue(val)) return full;
       count += 1;
-      return `[REDACTED:${rule.name}]`;
+      return `[REDACTED:${GENERIC_ASSIGNMENT_RULE.name}]`;
     });
+
+    parts[i] = line;
   }
-  return { redacted, count, findings };
+
+  return { redacted: parts.join(""), count, findings };
+}
+
+/**
+ * Reads a local transcript file safely:
+ * - Refuses symlinks and non-regular files via `lstatSync` (V4-BASE-04 / SEC-V4-HOOKS-05).
+ * - Caps reads to `<= maxBytes` (default 2 MiB) via tail read for large JSONL files.
+ */
+export function readBoundedTranscript(filePath, opts = {}) {
+  const maxBytes =
+    Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? Math.min(Math.floor(opts.maxBytes), MAX_TRANSCRIPT_READ_BYTES)
+      : MAX_TRANSCRIPT_READ_BYTES;
+
+  const lst = fs.lstatSync(filePath);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Security error: refusing to read symlink transcript (${filePath})`);
+  }
+  if (!lst.isFile()) {
+    throw new Error(`Security error: refusing to read non-regular transcript (${filePath})`);
+  }
+
+  if (lst.size <= maxBytes) {
+    const text = fs.readFileSync(filePath, "utf8");
+    return { text, truncated: false, totalBytes: lst.size, readBytes: lst.size };
+  }
+
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, lst.size - maxBytes);
+    let text = buf.subarray(0, bytesRead).toString("utf8");
+    // Drop leading partial JSONL line when tail-sliced mid-record
+    const firstNl = text.indexOf("\n");
+    if (firstNl !== -1 && firstNl < text.length - 1) {
+      text = text.slice(firstNl + 1);
+    }
+    return { text, truncated: true, totalBytes: lst.size, readBytes: bytesRead };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function extractTextFromContent(content) {
@@ -227,21 +667,40 @@ function normalizeTranscriptMessages(rawText) {
   return [{ role: "transcript", text: trimmed }];
 }
 
-const FILE_PATH_RE = /\b(?:src|cli|test|migrations|scripts|app|lib|packages)\/[a-zA-Z0-9._/-]+\.[a-zA-Z0-9]{1,8}\b/g;
+const FILE_PATH_RE =
+  /\b(?:src|cli|test|migrations|scripts|app|lib|packages)\/[a-zA-Z0-9._/-]+\.[a-zA-Z0-9]{1,8}\b/g;
 
 /**
  * Parses a local agent session transcript (read-only) into a structured, secret-redacted Markdown context.
+ * Decodes JSON/JSONL messages BEFORE redaction so escaped quotes (`\"`) and serialized newlines (`\\n`)
+ * cannot bypass Rule #10 or bleed `oav:allow-secret` across logical lines (CR-BE02-02).
  */
 export function parseSessionTranscript(rawText, opts = {}) {
-  const { redacted, count: redactedCount, findings } = redactSecrets(rawText);
-  const messages = normalizeTranscriptMessages(redacted);
+  const rawMessages = normalizeTranscriptMessages(rawText);
+  let redactedCount = 0;
+  const findings = [];
+  const messages = rawMessages.map((m) => {
+    const res = redactSecrets(m.text);
+    redactedCount += res.count;
+    if (res.findings.length > 0) findings.push(...res.findings);
+    return { role: m.role, text: res.redacted };
+  });
   const agent = opts.agent || "local-session";
 
   const userMsgs = messages.filter((m) => m.role === "user" || m.role === "human");
   const assistantMsgs = messages.filter((m) => m.role === "assistant" || m.role === "model");
 
-  const firstGoal = (userMsgs[0]?.text || messages[0]?.text || "Captured session").split(/\r?\n/)[0].slice(0, 140);
-  const title = opts.title || firstGoal;
+  const firstGoal = (userMsgs[0]?.text || messages[0]?.text || "Captured session")
+    .split(/\r?\n/)[0]
+    .slice(0, 140);
+
+  let title = firstGoal;
+  if (typeof opts.title === "string" && opts.title.length > 0) {
+    const titleRes = redactSecrets(opts.title);
+    title = titleRes.redacted;
+    redactedCount += titleRes.count;
+    if (titleRes.findings.length > 0) findings.push(...titleRes.findings);
+  }
 
   const fileMatches = new Set();
   for (const m of messages) {
@@ -306,19 +765,57 @@ export function parseSessionTranscript(rawText, opts = {}) {
 }
 
 /**
- * Read-only scan for the most recent local transcript file across Claude Code, Codex, and Antigravity.
+ * Bounded, symlink-refusing transcript reader + parser wrapper for `oav capture` and `--auto-capture`.
  */
-export function findLatestTranscript(homeDir = os.homedir()) {
-  const candidates = [
-    { agent: "claude", root: path.join(homeDir, ".claude", "projects") },
-    { agent: "codex", root: path.join(homeDir, ".codex", "sessions") },
-    { agent: "antigravity", root: path.join(homeDir, ".gemini", "antigravity", "brain") },
+export function captureAgentTranscript(filePath, opts = {}) {
+  const { text, truncated, totalBytes, readBytes } = readBoundedTranscript(filePath, opts);
+  const parsed = parseSessionTranscript(text, opts);
+  return {
+    ...parsed,
+    path: filePath,
+    truncated,
+    totalBytes,
+    readBytes,
+  };
+}
+
+/**
+ * Read-only scan for the most recent local transcript file across Claude Code, Codex, and Antigravity.
+ * Uses `lstatSync` to refuse symlinks and non-regular files.
+ */
+export function findLatestTranscript(homeDir = os.homedir(), opts = {}) {
+  const absHome = path.resolve(homeDir);
+  const canonHome = resolveCanonicalPath(absHome);
+  const agentFilter = typeof opts.agent === "string" && opts.agent.trim() ? opts.agent.trim().toLowerCase() : "";
+  const allCandidates = [
+    { agent: "claude", root: path.join(absHome, ".claude", "projects") },
+    { agent: "codex", root: path.join(absHome, ".codex", "sessions") },
+    { agent: "antigravity", root: path.join(absHome, ".gemini", "antigravity", "brain") },
   ];
+  const candidates = agentFilter
+    ? allCandidates.filter((c) => c.agent === agentFilter)
+    : allCandidates;
 
   let best = null;
 
+  function isInsideHome(dir) {
+    if (!canonHome) return false;
+    const canonDir = resolveCanonicalPath(dir);
+    if (!canonDir) return false;
+    const rel = path.relative(canonHome, canonDir);
+    return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+  }
+
   function walk(dir, agent, depth) {
-    if (depth > 4 || !fs.existsSync(dir)) return;
+    if (depth > 4) return;
+    let dirStat;
+    try {
+      dirStat = fs.lstatSync(dir);
+    } catch {
+      return;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || !isInsideHome(dir)) return;
+
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -332,9 +829,14 @@ export function findLatestTranscript(homeDir = os.homedir()) {
         walk(full, agent, depth + 1);
       } else if (entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name === "transcript.jsonl")) {
         try {
-          const stat = fs.statSync(full);
-          if (stat.size > 0 && (!best || stat.mtimeMs > best.mtimeMs)) {
-            best = { agent, path: full, mtimeMs: stat.mtimeMs };
+          const stat = fs.lstatSync(full);
+          if (
+            !stat.isSymbolicLink() &&
+            stat.isFile() &&
+            stat.size > 0 &&
+            (!best || stat.mtimeMs > best.mtimeMs)
+          ) {
+            best = { agent, path: full, mtimeMs: stat.mtimeMs, size: stat.size };
           }
         } catch {
           // ignore unreadable files

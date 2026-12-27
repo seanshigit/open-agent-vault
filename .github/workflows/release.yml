@@ -1,0 +1,285 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Release Verification Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify release tag aligns with package.json version
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const version = String(pkg.version || "");
+          if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+            console.error(`FAIL: package.json version '${version}' is not valid semver.`);
+            process.exit(1);
+          }
+
+          if (process.env.GITHUB_EVENT_NAME === "push" && process.env.GITHUB_REF_TYPE === "tag") {
+            const tag = process.env.GITHUB_REF_NAME || "";
+            const expected = `v${version}`;
+            if (tag !== expected) {
+              console.error(
+                `FAIL: Git tag '${tag}' does not match package.json version '${expected}'.`
+              );
+              process.exit(1);
+            }
+            console.log(`OK: Git tag '${tag}' matches package.json version '${version}'.`);
+          } else {
+            console.log(`OK: Manual dispatch verified package.json semver '${version}'.`);
+          }
+          EOF
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Validate local D1 migrations
+        env:
+          WRANGLER_HIDE_BANNER: "true"
+        run: npx wrangler d1 migrations apply VAULT_DB --local -y
+
+      - name: Guard runtime dependencies & One-Click Deploy config
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const deps = Object.keys(pkg.dependencies || {});
+          if (deps.length !== 1 || deps[0] !== "hono") {
+            console.error(
+              `FAIL: package.json runtime dependencies must be strictly ["hono"], got ${JSON.stringify(deps)}`
+            );
+            process.exit(1);
+          }
+          console.log(`OK: runtime dependencies strictly ${JSON.stringify(deps)}`);
+
+          const wranglerRaw = fs.readFileSync("wrangler.jsonc", "utf8");
+          if (
+            /\bdatabase_id\b/i.test(wranglerRaw) ||
+            /\baccount_id\b/i.test(wranglerRaw) ||
+            /"ai"\s*:/i.test(wranglerRaw)
+          ) {
+            console.error(
+              'FAIL: wrangler.jsonc must not contain hardcoded database_id, account_id, or "ai" binding (breaks One-Click Deploy / Free Plan)'
+            );
+            process.exit(1);
+          }
+          if (!/"minify"\s*:\s*true\b/.test(wranglerRaw)) {
+            console.error(
+              'FAIL: wrangler.jsonc must preserve "minify": true for Worker bundle ceiling compliance'
+            );
+            process.exit(1);
+          }
+          console.log('OK: wrangler.jsonc is clean for One-Click Deploy ("minify": true verified)');
+          EOF
+
+      - name: Static security & README asset guards
+        run: |
+          set -euo pipefail
+
+          status=0
+          grep -rn "execSync" cli/ || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "FAIL: execSync is forbidden in cli/ (use execFileSync or spawnSync with arg arrays)."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning cli/ for execSync (exit $status)."
+            exit "$status"
+          fi
+          echo "OK: 0 execSync references in cli/"
+
+          status=0
+          grep -rnE 'shell[[:space:]]*:[[:space:]]*true' cli/ || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "FAIL: shell: true is forbidden in cli/ (pass explicit arg arrays to execFileSync/spawnSync)."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning cli/ for shell: true (exit $status)."
+            exit "$status"
+          fi
+          echo "OK: 0 shell: true usages in cli/"
+
+          status=0
+          grep -rnEi '(^|[[:space:]])onclick[[:space:]]*=|onclick=' src/ui* || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "FAIL: inline onclick= handler is forbidden in src/ui* (use addEventListener delegation)."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning src/ui* (exit $status)."
+            exit "$status"
+          fi
+          echo "OK: 0 inline onclick= handlers in src/ui*"
+
+          STYLE_FILES=(src/ui/markup.ts src/ui/client.ts)
+          if [ -f src/ui/demo.ts ]; then
+            STYLE_FILES+=(src/ui/demo.ts)
+          fi
+          status=0
+          grep -rnE 'style="' "${STYLE_FILES[@]}" || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "FAIL: inline style=\"...\" attribute is forbidden in ${STYLE_FILES[*]} (strict CSP3 nonce policy)."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "FAIL: grep error while scanning ${STYLE_FILES[*]} (exit $status)."
+            exit "$status"
+          fi
+          echo "OK: 0 inline style=\"...\" attributes in ${STYLE_FILES[*]}"
+
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+
+          const readme = fs.readFileSync("README.md", "utf8");
+          const allMatches =
+            readme.match(/https:\/\/cdn\.jsdelivr\.net\/gh\/seanshigit\/open-agent-vault[^\s"'<>]*/g) || [];
+          const pinnedMatches =
+            readme.match(/https:\/\/cdn\.jsdelivr\.net\/gh\/seanshigit\/open-agent-vault@[0-9a-f]{7,40}\/assets\/[^\s"'<>]+/g) || [];
+          if (allMatches.length !== 4 || pinnedMatches.length !== 4) {
+            console.error(
+              `FAIL: README.md must contain exactly 4 commit-pinned jsDelivr asset images (found total=${allMatches.length}, pinned=${pinnedMatches.length})`
+            );
+            process.exit(1);
+          }
+          console.log("OK: README.md has exactly 4 commit-pinned jsDelivr images");
+          EOF
+
+      - name: Worker bundle dry-run & size ceiling (<= 260 KiB raw / <= 72 KiB gzip)
+        env:
+          WRANGLER_HIDE_BANNER: "true"
+        run: |
+          set -euo pipefail
+          DRY_RUN_LOG="$(mktemp)"
+          trap 'rm -f "$DRY_RUN_LOG"' EXIT
+          npx wrangler deploy --dry-run 2>&1 | tee "$DRY_RUN_LOG"
+
+          node --input-type=module - "$DRY_RUN_LOG" <<'EOF'
+          import fs from "node:fs";
+
+          const output = fs.readFileSync(process.argv[2], "utf8");
+          const m = output.match(
+            /Total Upload:\s*([0-9.]+)\s*(B|KiB|KB|MiB|MB)\s*\/\s*gzip:\s*([0-9.]+)\s*(B|KiB|KB|MiB|MB)/i
+          );
+          if (!m) {
+            console.error("FAIL: Could not parse 'Total Upload: ... / gzip: ...' from wrangler deploy --dry-run output.");
+            process.exit(1);
+          }
+          const toKiB = (val, unit) => {
+            const n = Number(val);
+            switch (unit.toLowerCase()) {
+              case "b":
+                return n / 1024;
+              case "kib":
+              case "kb":
+                return n;
+              case "mib":
+              case "mb":
+                return n * 1024;
+              default:
+                throw new Error(`Unsupported unit: ${unit}`);
+            }
+          };
+          const rawKiB = toKiB(m[1], m[2]);
+          const gzipKiB = toKiB(m[3], m[4]);
+          const RAW_MAX = 260;
+          const GZIP_MAX = 72;
+          if (!(rawKiB <= RAW_MAX) || !(gzipKiB <= GZIP_MAX)) {
+            console.error(
+              `FAIL: Worker bundle exceeds ceiling — raw=${rawKiB.toFixed(2)} KiB (limit <= ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (limit <= ${GZIP_MAX} KiB)`
+            );
+            process.exit(1);
+          }
+          console.log(
+            `OK: Worker bundle within ceiling — raw=${rawKiB.toFixed(2)} KiB (<= ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (<= ${GZIP_MAX} KiB)`
+          );
+          EOF
+
+  release:
+    name: Create GitHub Release & Optional npm Publish
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          TAG="$(node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const candidate =
+            process.env.GITHUB_REF_TYPE === "tag"
+              ? process.env.GITHUB_REF_NAME || ""
+              : `v${pkg.version || ""}`;
+          if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(candidate)) {
+            console.error(`FAIL: Invalid release tag '${candidate}'.`);
+            process.exit(1);
+          }
+          process.stdout.write(candidate);
+          EOF
+          )"
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; skipping creation."
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes
+          fi
+
+      - name: Check npm publish credentials
+        id: npm_check
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping npm publish: NPM_TOKEN secret is not set."
+          fi
+
+      - uses: actions/setup-node@v6
+        if: steps.npm_check.outputs.configured == 'true'
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish package to npm
+        if: steps.npm_check.outputs.configured == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public

@@ -5,8 +5,8 @@ import { VaultPayloadTooLargeError } from "./security";
 
 const DAY = 86_400_000;
 const setOf = (s: string, empty = false) => new Set(empty ? ["", ...s.split(" ")] : s.split(" "));
-const CMDS = setOf("init status push pull watch daemon rules capture history revert audit token memory task project context drive insights mcp doctor unknown");
-const SUBS = setOf("sync install uninstall status compile list create revoke save get search log push pull detect add remove share unshare delete export upload", true);
+const CMDS = setOf("init status push pull watch daemon rules capture history revert audit token memory task project context drive insights mcp doctor hooks diff resolve upgrade unknown");
+const SUBS = setOf("sync install uninstall status compile drift list create revoke save get search log push pull detect add remove share unshare delete export upload run auto-capture rules-recompile", true);
 const ERRS = setOf("timeout http_401 http_403 http_404 http_409_conflict http_422_secret http_429_rate_limit http_5xx network config usage other", true);
 const MODES = setOf("fast full noop", true);
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/, HASH_RE = /^[a-f0-9]{8,16}$/, EID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
@@ -193,7 +193,7 @@ export async function getVaultInsights(env: VaultEnv, auth: AuthPrincipal, opts:
     [rlA >= 3 || rlT >= 3, "high", "AUTH_RATE_LIMIT_SPIKE", `${rlA + rlT} rate-limit lockout/429 event(s) detected in the last ${windowDays}d.`, "Verify tokens (`oav doctor`) and `/api/audit`."],
     [(errorCounts.http_422_secret ?? 0) > 0, "medium", "SECRET_GUARD_FRICTION", `${errorCounts.http_422_secret} push/save blocked by secret scanner (HTTP 422).`, "Remove raw credentials or enable E2EE."],
     [slow.length > 0, "medium", "SLOW_HOTPATH", slow.map((c) => `${c.command} (p95=${c.p95Ms}ms)`).join(", "), "Use v3 targeted `oav watch` fast-path."],
-    [(errorCounts.http_409_conflict ?? 0) > 0, "medium", "SYNC_CONFLICT_FRICTION", `${errorCounts.http_409_conflict} optimistic-concurrency conflict(s) (HTTP 409).`, "Run `oav pull` before pushing."],
+    [(errorCounts.http_409_conflict ?? 0) > 0, "medium", "SYNC_CONFLICT_FRICTION", `${errorCounts.http_409_conflict} optimistic-concurrency conflict(s) (HTTP 409).`, "Inspect with `oav diff` and resolve safely via `oav resolve <kind> <slug> --keep merge`."],
     [manual >= 5 && (rByC.get("watch sync") ?? 0) === 0, "low", "MANUAL_SYNC_REPETITION", `${manual} manual push/drive-push runs in ${windowDays}d without automated watch sync.`, "Run `oav daemon install`."],
     [unused.length > 0, "low", "UNDERUSED_CAPABILITIES", `Cloud vault has ${inventory.items} items, but 0 recorded activity in: ${unused.join(", ")}.`, "Try `oav mcp install`, `oav project push`, or `oav context save`."],
   ];
