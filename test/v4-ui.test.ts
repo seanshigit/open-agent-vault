@@ -765,7 +765,7 @@ describe("v4 Web Console: Zero-Login Demo Sandbox, Guided Read-Only UX & Bilingu
       sb.cleanup();
     }
 
-    // Exact v4 UI gzip delta <= 6.00 KiB (6,144 B) + static security scan on demo.ts
+    // Cumulative v3->v5 UI gzip delta <= 9.50 KiB (6.0 KiB v4 + 3.5 KiB v5; per-release v5 <= 3.5 KiB enforced in v5-ui.test.ts)
     expect(() => new Function(DASHBOARD_DEMO_SCRIPT)).not.toThrow();
     const uiFiles = ["src/ui.ts", "src/ui/styles.ts", "src/ui/markup.ts", "src/ui/client.ts", "src/ui/demo.ts"];
     let combined = "";
@@ -773,10 +773,10 @@ describe("v4 Web Console: Zero-Login Demo Sandbox, Guided Read-Only UX & Bilingu
       const s = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
       combined += s;
       expect(s).not.toMatch(/\b(onclick|onchange|onsubmit|oninput|onerror|onload)\s*=/i);
-      if (rel !== "src/ui/styles.ts") expect(s).not.toMatch(/\bstyle\s*=\s*"/i);
+      if (rel !== "src/ui/styles.ts") expect(s).not.toMatch(/\bstyle\s*=\s*["']/i);
     }
     const combinedGzip = zlib.gzipSync(combined).length;
     const gzipDelta = combinedGzip - V3_UI_BASELINE_GZIP_BYTES;
-    expect(gzipDelta).toBeLessThanOrEqual(6 * 1024);
+    expect(gzipDelta).toBeLessThanOrEqual(9.5 * 1024);
   });
 });

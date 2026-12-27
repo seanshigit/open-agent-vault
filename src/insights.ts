@@ -1,17 +1,17 @@
 import { sha256Hex } from "./auth";
-import { VaultInputError, type SyncEventRow, type VaultEnv, type VaultItemKind } from "./db";
+import { VaultInputError, type InsightsGovernanceSummary, type SyncEventRow, type VaultEnv, type VaultItemKind } from "./db";
 import { hasScope, type AuthPrincipal } from "./platform";
 import { VaultPayloadTooLargeError } from "./security";
 
 const DAY = 86_400_000;
 const setOf = (s: string, empty = false) => new Set(empty ? ["", ...s.split(" ")] : s.split(" "));
-const CMDS = setOf("init status push pull watch daemon rules capture history revert audit token memory task project context drive insights mcp doctor hooks diff resolve upgrade unknown");
-const SUBS = setOf("sync install uninstall status compile drift list create revoke save get search log push pull detect add remove share unshare delete export upload run auto-capture rules-recompile", true);
+const CMDS = setOf("init status push pull watch daemon rules capture history revert audit token memory task project context drive insights mcp doctor hooks diff resolve upgrade outline section note feedback unknown");
+const SUBS = setOf("sync install uninstall status compile drift list create revoke save get search log push pull detect add remove share unshare delete export upload run stop auto-capture rules-recompile", true);
 const ERRS = setOf("timeout http_401 http_403 http_404 http_409_conflict http_422_secret http_429_rate_limit http_5xx network config usage other", true);
 const MODES = setOf("fast full noop", true);
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/, HASH_RE = /^[a-f0-9]{8,16}$/, EID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const enc = new TextEncoder(), n0 = (v: unknown) => Number(v) || 0, isStr = (v: unknown): v is string => typeof v === "string";
-const okOr = (c: boolean, m: string) => { if (!c) throw new VaultInputError(m); };
+const okOr = (c: boolean, m = "Invalid event") => { if (!c) throw new VaultInputError(m); };
 const pct1 = (a: number, b: number) => Number(((a / b) * 100).toFixed(1));
 
 export interface TrendMetric { current: number; previous: number; delta: number; deltaPct: number | null; direction: "up" | "down" | "flat" | "new"; }
@@ -27,6 +27,7 @@ export interface VaultInsightsResponse {
   windowDays: number; generatedAt: string; currentPeriod: { start: string; end: string }; previousPeriod: { start: string; end: string };
   principal: { actor: string; scopes: string[]; isAdmin: boolean };
   inventory: { skills: number; rules: number; knowledge: number; items: number; projects: number; projectFiles: number; contexts: number; sharedContexts: number; memories: number; tasks: number; tasksByStatus: { open: number; in_progress: number; done: number; cancelled: number }; activeTokens: number | null };
+  governance: InsightsGovernanceSummary;
   trends: { syncEvents: TrendMetric; itemWrites: TrendMetric; versionReverts: TrendMetric; projectSyncs: TrendMetric; contextWrites: TrendMetric; mcpCalls: TrendMetric; webhookIngresses: TrendMetric; auditEventsTotal: TrendMetric };
   adoptionFunnel: Array<{ capability: "items" | "projects" | "contexts" | "mcp" | "webhooks"; adopted: boolean; totalCount: number; recentActivityCount: number; previousActivityCount: number }>;
   mcpBreakdown: { current: { total: number; reads: number; writes: number; errors: number }; previous: { total: number; reads: number; writes: number; errors: number }; byTool: Array<{ tool: string; mode: "read" | "write"; calls: number; errors: number }> };
@@ -53,13 +54,15 @@ export async function ingestTelemetryEvents(env: VaultEnv, rawBody: string, clHd
   let droppedExpired = 0;
 
   for (const raw of evs as unknown[]) {
-    okOr(Boolean(raw) && typeof raw === "object" && !Array.isArray(raw), "Invalid event");
+    okOr(Boolean(raw) && typeof raw === "object" && !Array.isArray(raw));
     const e = raw as Record<string, unknown>, tsMs = isStr(e.ts) && ISO_RE.test(e.ts) ? Date.parse(e.ts) : NaN;
     const sub = e.sub ?? "", err = e.errorCategory ?? "", ret = e.httpRetries ?? 0, prx = e.proxyActive ?? false, mode = e.mode ?? "", ch = e.clientHash ?? "", eid = e.eventId ?? "";
-    okOr(Number.isFinite(tsMs) && tsMs <= maxTs && isStr(e.cmd) && CMDS.has(e.cmd) && isStr(sub) && SUBS.has(sub), "Invalid ts/cmd/sub");
-    okOr(typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 && e.durationMs <= 3_600_000 && typeof e.ok === "boolean", "Invalid durationMs/ok");
-    okOr(isStr(err) && ERRS.has(err) && typeof ret === "number" && Number.isInteger(ret) && ret >= 0 && ret <= 20 && typeof prx === "boolean", "Invalid error/retry/proxy");
-    okOr(isStr(mode) && MODES.has(mode) && isStr(ch) && (!ch || HASH_RE.test(ch)) && isStr(eid) && (!eid || EID_RE.test(eid)), "Invalid mode/hash/id");
+    okOr(
+      Number.isFinite(tsMs) && tsMs <= maxTs && isStr(e.cmd) && CMDS.has(e.cmd) && isStr(sub) && SUBS.has(sub) &&
+      typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 && e.durationMs <= 3_600_000 && typeof e.ok === "boolean" &&
+      isStr(err) && ERRS.has(err) && typeof ret === "number" && Number.isInteger(ret) && ret >= 0 && ret <= 20 && typeof prx === "boolean" &&
+      isStr(mode) && MODES.has(mode) && isStr(ch) && (!ch || HASH_RE.test(ch)) && isStr(eid) && (!eid || EID_RE.test(eid)),
+    );
     if (tsMs < minTs) { droppedExpired += 1; continue; }
     const normTs = new Date(tsMs).toISOString(), dur = Math.round(e.durationMs as number), errCat = e.ok ? "" : (err as string);
     const id = (eid as string) || (await sha256Hex(`${actor}|${ch}|${normTs}|${e.cmd}|${sub}|${dur}|${e.ok ? 1 : 0}|${errCat}|${ret}|${mode}`)).slice(0, 32);
@@ -96,10 +99,11 @@ export async function getVaultInsights(env: VaultEnv, auth: AuthPrincipal, opts:
   const C = (q: string, a: string) => `(SELECT COUNT(*) FROM ${q}) AS ${a}`;
   const SI = (c: string, a: string) => `SUM(CASE WHEN ${c} THEN 1 ELSE 0 END) AS ${a}`;
   const RN = (p: number, a: string) => `COALESCE(MAX(CASE WHEN rn = ((${p} * cnt + 99) / 100) THEN duration_ms END), 0) AS ${a}`;
+  const G = (t: string, p: string) => `${C(`${t} WHERE status = 'active'`, `${p}_active`)}, ${C(`${t} WHERE status = 'pending_verification'`, `${p}_pending`)}, ${C(`${t} WHERE status = 'outdated'`, `${p}_outdated`)}, ${C(`${t} WHERE status = 'archived'`, `${p}_archived`)}, (SELECT COALESCE(SUM(use_count), 0) FROM ${t}) AS ${p}_used, (SELECT COALESCE(SUM(reject_count), 0) FROM ${t}) AS ${p}_rejected`;
 
   const stmts: D1PreparedStatement[] = [
     db.prepare("SELECT kind, COUNT(*) AS count FROM vault_items GROUP BY kind"),
-    db.prepare(`SELECT ${[C("memories", "memories"), C("projects", "projects"), C("project_files", "project_files"), C("contexts", "contexts"), C("contexts WHERE share_token_hash != ''", "shared_contexts"), C("tasks WHERE status = 'open'", "tasks_open"), C("tasks WHERE status = 'in_progress'", "tasks_in_progress"), C("tasks WHERE status = 'done'", "tasks_done"), C("tasks WHERE status = 'cancelled'", "tasks_cancelled"), C("api_tokens WHERE revoked_at = ''", "active_tokens"), "(SELECT COALESCE(SUM(call_count), 0) FROM mcp_usage_hourly WHERE mode = 'read') AS mcp_reads_total", "(SELECT COALESCE(SUM(call_count), 0) FROM mcp_usage_hourly WHERE mode = 'write') AS mcp_writes_total", C("audit_logs WHERE action >= 'mcp.' AND action < 'mcp/'", "mcp_audit_total"), C("audit_logs WHERE action = 'webhook.ingress'", "webhook_total")].join(", ")}`),
+    db.prepare(`SELECT ${C("memories", "memories")}, ${C("projects", "projects")}, ${C("project_files", "project_files")}, ${C("contexts", "contexts")}, ${C("contexts WHERE share_token_hash != ''", "shared_contexts")}, ${C("tasks WHERE status = 'open'", "tasks_open")}, ${C("tasks WHERE status = 'in_progress'", "tasks_in_progress")}, ${C("tasks WHERE status = 'done'", "tasks_done")}, ${C("tasks WHERE status = 'cancelled'", "tasks_cancelled")}, ${C("api_tokens WHERE revoked_at = ''", "active_tokens")}, (SELECT COALESCE(SUM(call_count), 0) FROM mcp_usage_hourly WHERE mode = 'read') AS mcp_reads_total, (SELECT COALESCE(SUM(call_count), 0) FROM mcp_usage_hourly WHERE mode = 'write') AS mcp_writes_total, ${C("audit_logs WHERE action >= 'mcp.' AND action < 'mcp/'", "mcp_audit_total")}, ${C("audit_logs WHERE action = 'webhook.ingress'", "webhook_total")}, ${G("memories", "mem")}, ${G("contexts", "ctx")}`),
     db.prepare(`SELECT ${P}, COUNT(*) AS count FROM sync_events ${W} GROUP BY period`).bind(curS, prevS, nowIso),
     db.prepare(`SELECT ${P}, COUNT(*) AS count FROM vault_versions ${W} GROUP BY period`).bind(curS, prevS, nowIso),
     db.prepare(`SELECT action, ${P}, COUNT(*) AS count FROM audit_logs ${W} GROUP BY action, period ORDER BY count DESC, action ASC`).bind(curS, prevS, nowIso),
@@ -183,26 +187,43 @@ export async function getVaultInsights(env: VaultEnv, auth: AuthPrincipal, opts:
     ({ capability, adopted: totalCount > 0 || recentActivityCount > 0, totalCount, recentActivityCount, previousActivityCount });
   const adoptionFunnel = [stg("items", inventory.items, verC, verP), stg("projects", inventory.projects, projC, projP), stg("contexts", inventory.contexts, ctxC, ctxP), stg("mcp", mcpLife, mcpBreakdown.current.total, mcpBreakdown.previous.total), stg("webhooks", n0(sc.webhook_total), hookC, hookP)];
 
+  const govBy = (p: string, tot: number) =>
+    sc[`${p}_active`] !== undefined || sc[`${p}_pending`] !== undefined || sc[`${p}_outdated`] !== undefined || sc[`${p}_archived`] !== undefined
+      ? { active: n0(sc[`${p}_active`]), pending_verification: n0(sc[`${p}_pending`]), outdated: n0(sc[`${p}_outdated`]), archived: n0(sc[`${p}_archived`]) }
+      : { active: tot, pending_verification: 0, outdated: 0, archived: 0 };
+  const memoriesByStatus = govBy("mem", inventory.memories), contextsByStatus = govBy("ctx", inventory.contexts);
+  const totalUsed = n0(sc.mem_used) + n0(sc.ctx_used), totalRejected = n0(sc.mem_rejected) + n0(sc.ctx_rejected), fbTotal = totalUsed + totalRejected;
+  const adoptionRate = fbTotal > 0 ? pct1(totalUsed, fbTotal) : null;
+  const governance: InsightsGovernanceSummary = { memoriesByStatus, contextsByStatus, feedback: { totalUsed, totalRejected, adoptionRate } };
+  const totalGov = inventory.memories + inventory.contexts, pendingGov = memoriesByStatus.pending_verification + contextsByStatus.pending_verification, outdatedGov = memoriesByStatus.outdated + contextsByStatus.outdated;
+  const staleGov = pendingGov + outdatedGov, staleRatio = totalGov > 0 ? staleGov / totalGov : 0;
+  const staleMed = totalGov >= 5 && (staleGov >= 10 || staleRatio >= 0.5), staleLow = totalGov >= 5 && !staleMed && (staleGov >= 5 || staleRatio >= 0.3);
+  const staleEv = `${staleGov}/${totalGov} memories/contexts are pending (${pendingGov}) or outdated (${outdatedGov}) (${totalGov > 0 ? pct1(staleGov, totalGov) : 0}%).`;
+  const staleRec = "Verify pending records via `oav feedback used <id> --verify` or archive outdated entries.";
+
   const net = (errorCounts.timeout ?? 0) + (errorCounts.network ?? 0), rlA = ga(aC, "auth.rate_limit"), rlT = errorCounts.http_429_rate_limit ?? 0;
   const slow = commands.filter((c) => c.p95Ms >= 2000).sort((a, b) => b.p95Ms - a.p95Ms || a.command.localeCompare(b.command));
   const manual = (rByC.get("push") ?? 0) + (rByC.get("drive push") ?? 0);
   const unused = inventory.items > 0 ? adoptionFunnel.filter((s) => s.capability !== "items" && !s.adopted).map((s) => s.capability) : [];
   const rules: Array<[boolean, "high" | "medium" | "low", string, string, string]> = [
-    [totalRuns >= 3 && (failedRuns >= 3 || failedRuns / totalRuns >= 0.15), "high", "HIGH_FAILURE_RATE", `${failedRuns}/${totalRuns} CLI runs failed (${(100 - successRate).toFixed(1)}% failure rate).`, "Run `oav doctor`."],
-    [net > 0 || totalRetries >= 3, "high", "NETWORK_OR_PROXY_FRICTION", `${net} timeout/network error(s) and ${totalRetries} HTTP retry(s) in the last ${windowDays}d.`, "Check proxy via `oav doctor` or `OAV_NO_PROXY=1`."],
-    [rlA >= 3 || rlT >= 3, "high", "AUTH_RATE_LIMIT_SPIKE", `${rlA + rlT} rate-limit lockout/429 event(s) detected in the last ${windowDays}d.`, "Verify tokens (`oav doctor`) and `/api/audit`."],
-    [(errorCounts.http_422_secret ?? 0) > 0, "medium", "SECRET_GUARD_FRICTION", `${errorCounts.http_422_secret} push/save blocked by secret scanner (HTTP 422).`, "Remove raw credentials or enable E2EE."],
-    [slow.length > 0, "medium", "SLOW_HOTPATH", slow.map((c) => `${c.command} (p95=${c.p95Ms}ms)`).join(", "), "Use v3 targeted `oav watch` fast-path."],
-    [(errorCounts.http_409_conflict ?? 0) > 0, "medium", "SYNC_CONFLICT_FRICTION", `${errorCounts.http_409_conflict} optimistic-concurrency conflict(s) (HTTP 409).`, "Inspect with `oav diff` and resolve safely via `oav resolve <kind> <slug> --keep merge`."],
-    [manual >= 5 && (rByC.get("watch sync") ?? 0) === 0, "low", "MANUAL_SYNC_REPETITION", `${manual} manual push/drive-push runs in ${windowDays}d without automated watch sync.`, "Run `oav daemon install`."],
-    [unused.length > 0, "low", "UNDERUSED_CAPABILITIES", `Cloud vault has ${inventory.items} items, but 0 recorded activity in: ${unused.join(", ")}.`, "Try `oav mcp install`, `oav project push`, or `oav context save`."],
+    [totalRuns >= 3 && (failedRuns >= 3 || failedRuns / totalRuns >= 0.15), "high", "HIGH_FAILURE_RATE", `${failedRuns}/${totalRuns} failed (${(100 - successRate).toFixed(1)}%).`, "Run `oav doctor`."],
+    [net > 0 || totalRetries >= 3, "high", "NETWORK_OR_PROXY_FRICTION", `${net} network errors, ${totalRetries} retries (${windowDays}d).`, "Run `oav doctor` or `OAV_NO_PROXY=1`."],
+    [rlA >= 3 || rlT >= 3, "high", "AUTH_RATE_LIMIT_SPIKE", `${rlA + rlT} rate-limit events (${windowDays}d).`, "Check tokens via `oav doctor`."],
+    [(errorCounts.http_422_secret ?? 0) > 0, "medium", "SECRET_GUARD_FRICTION", `${errorCounts.http_422_secret} blocked by secret guard (422).`, "Remove raw secrets or enable E2EE."],
+    [slow.length > 0, "medium", "SLOW_HOTPATH", slow.map((c) => `${c.command} (${c.p95Ms}ms)`).join(", "), "Use targeted `oav watch`."],
+    [(errorCounts.http_409_conflict ?? 0) > 0, "medium", "SYNC_CONFLICT_FRICTION", `${errorCounts.http_409_conflict} conflicts (409).`, "Inspect with `oav diff` and resolve safely via `oav resolve <kind> <slug> --keep merge`."],
+    [staleMed, "medium", "STALE_MEMORIES", staleEv, staleRec],
+    [fbTotal >= 5 && adoptionRate !== null && adoptionRate < 50, "medium", "LOW_ADOPTION_MEMORY", `Recall adoption rate is ${adoptionRate}% (${totalUsed} used vs ${totalRejected} rejected).`, "Prune noisy memories via `oav feedback outdated <id>` and tighten project scoping."],
+    [manual >= 5 && (rByC.get("watch sync") ?? 0) === 0, "low", "MANUAL_SYNC_REPETITION", `${manual} manual pushes without watch (${windowDays}d).`, "Run `oav daemon install`."],
+    [staleLow, "low", "STALE_MEMORIES", staleEv, staleRec],
+    [unused.length > 0, "low", "UNDERUSED_CAPABILITIES", `Unused: ${unused.join(", ")}.`, "Try `oav mcp install`, `oav project push`, or `oav context save`."],
   ];
   const sev = { high: 0, medium: 1, low: 2 } as const;
   const frictions = rules.filter((r) => r[0]).map(([, severity, code, evidence, recommendation]) => ({ severity, code, evidence, recommendation })).sort((a, b) => sev[a.severity] - sev[b.severity] || a.code.localeCompare(b.code));
 
   return {
     windowDays, generatedAt: nowIso, currentPeriod: { start: curS, end: nowIso }, previousPeriod: { start: prevS, end: curS },
-    principal: { actor: auth.actor, scopes: auth.scopes, isAdmin }, inventory,
+    principal: { actor: auth.actor, scopes: auth.scopes, isAdmin }, inventory, governance,
     trends: { syncEvents: computeTrend(syncC, syncP), itemWrites: computeTrend(verC, verP), versionReverts: computeTrend(ga(aC, "version.revert"), ga(aP, "version.revert")), projectSyncs: computeTrend(projC, projP), contextWrites: computeTrend(ctxC, ctxP), mcpCalls: computeTrend(mcpBreakdown.current.total, mcpBreakdown.previous.total), webhookIngresses: computeTrend(hookC, hookP), auditEventsTotal: computeTrend(aTotC, aTotP) },
     adoptionFunnel, mcpBreakdown,
     telemetry: { hasData: totalRuns > 0, totalRuns, okRuns, failedRuns, successRate, totalRetries, watchSyncFastPathRate, commands, errorCounts },

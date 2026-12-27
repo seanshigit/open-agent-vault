@@ -541,8 +541,8 @@ describe("v2 Platform: Versions, Audit Logs, Scoped Tokens, Webhooks, FTS5 Fallb
       );
       return ((await r.json()) as { result: { tools: Array<{ name: string }> } }).result.tools;
     };
-    expect(await listTools("master-secret-key")).toHaveLength(13);
-    expect(await listTools(readTok)).toHaveLength(9);
+    expect(await listTools("master-secret-key")).toHaveLength(17);
+    expect(await listTools(readTok)).toHaveLength(12);
     expect((await listTools(alphaTok)).map((t) => t.name).sort()).toEqual(["project_get_file", "project_search"]);
     expect(await listTools(whTok)).toHaveLength(0);
 

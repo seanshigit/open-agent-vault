@@ -36,7 +36,7 @@ export function applySecurityHeaders(h: Headers, opts: { dashboardNonce?: string
   if (opts.isShare) h.set("X-Robots-Tag", "noindex, nofollow");
 }
 
-function originOk(o: string, raw: string | undefined): boolean {
+const originOk = (o: string, raw: string | undefined): boolean => {
   if (!o || !raw) return false;
   for (const p of raw.split(",")) {
     const s = p.trim();
@@ -53,7 +53,7 @@ export function createStrictCorsMiddleware<E extends { Bindings: { CORS_ALLOWED_
       const h = new Headers();
       if (ok) {
         h.set("Access-Control-Allow-Origin", o); h.set("Vary", "Origin");
-        h.set("Access-Control-Allow-Methods", c.req.path === "/mcp" ? "POST, OPTIONS" : "GET, POST, PUT, DELETE, OPTIONS");
+        h.set("Access-Control-Allow-Methods", c.req.path === "/mcp" ? "POST, OPTIONS" : "GET, POST, PUT, PATCH, DELETE, OPTIONS");
         h.set("Access-Control-Allow-Headers", "Authorization, Content-Type"); h.set("Access-Control-Max-Age", "600");
       }
       return new Response(null, { status: 204, headers: h });

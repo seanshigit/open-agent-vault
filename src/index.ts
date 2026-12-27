@@ -1,4 +1,4 @@
-import { Hono, type MiddlewareHandler } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { extractBearerToken, timingSafeEqualStrings } from "./auth";
 import {
   VaultConflictError,
@@ -19,9 +19,13 @@ import {
   listTasks,
   listVaultItems,
   normalizeSlug,
+  patchMemory,
+  reconcileMemories,
+  recordGovernanceFeedback,
   upsertTask,
   upsertVaultItem,
   validateTargetPath,
+  type GovernanceStatus,
   type TaskStatus,
   type VaultEnv,
   type VaultItemKind,
@@ -34,11 +38,14 @@ import {
   getSharedContextByToken,
   isValidShareToken,
   listContexts,
+  patchContext,
+  reconcileContexts,
   revokeContextShare,
   upsertContext,
 } from "./contexts";
 import { exportVaultBlobs, exportVaultBundle } from "./export";
 import { getVaultInsights, ingestTelemetryEvents } from "./insights";
+import { parseMarkdownOutline, readMarkdownSection } from "./markdown";
 import { handleMcpRequest } from "./mcp";
 import {
   authenticateScopedToken,
@@ -76,30 +83,70 @@ import {
 } from "./security";
 import { renderDashboardHtml } from "./ui";
 
-type AppBindings = Cloudflare.Env & {
-  VAULT_API_KEY?: string;
-  CORS_ALLOWED_ORIGINS?: string;
+type AppBindings = Cloudflare.Env & { VAULT_API_KEY?: string; CORS_ALLOWED_ORIGINS?: string };
+type AppVariables = { auth: AuthPrincipal; cspNonce?: string };
+type Ctx = Context<{ Bindings: AppBindings; Variables: AppVariables }>;
+export interface CreateAppOptions { rateLimit?: RateLimiterOptions; }
+
+const SHA_RE = /^[a-f0-9]{64}$/i, MAX_REC = 65_536, MAX_REC_RAW = 131_072, utf8Enc = new TextEncoder();
+const REC_BIG = "Reconcile payload exceeds 64 KiB limit", SEC_BLK = "Save blocked: secret patterns detected";
+const bq = (v: string | undefined) => v === "1" || v === "true";
+const nq = (raw: string | undefined, name: string, min: number): number | undefined => {
+  if (!raw) return undefined;
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(n) || n < min) throw new VaultInputError(`Invalid ${name}`);
+  return n;
 };
 
-type AppVariables = {
-  auth: AuthPrincipal;
-  cspNonce?: string;
-};
-
-export interface CreateAppOptions {
-  rateLimit?: RateLimiterOptions;
+const readBoundedReconcileBody = async (c: Ctx) => {
+  const cl = Number(c.req.header("Content-Length") || 0);
+  if (Number.isFinite(cl) && cl > MAX_REC_RAW) throw new VaultPayloadTooLargeError(REC_BIG);
+  const raw = await c.req.text();
+  if (utf8Enc.encode(raw).byteLength > MAX_REC_RAW) throw new VaultPayloadTooLargeError(REC_BIG);
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new VaultInputError("Invalid JSON body"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new VaultInputError("Invalid JSON body");
+  const b = parsed as Record<string, unknown>;
+  if (typeof b.content === "string" && utf8Enc.encode(b.content).byteLength > MAX_REC) throw new VaultPayloadTooLargeError(REC_BIG);
+  return {
+    content: typeof b.content === "string" ? b.content : "",
+    title: typeof b.title === "string" ? b.title : undefined,
+    project: typeof b.project === "string" ? b.project : typeof b.projectSlug === "string" ? b.projectSlug : undefined,
+    tags: Array.isArray(b.tags) ? b.tags.filter((x): x is string => typeof x === "string") : undefined,
+    limit: typeof b.limit === "number" ? b.limit : undefined,
+  };
 }
 
-function validateVersionSlug(rawEncoded: string): string {
-  const decoded = safeDecodeURIComponent(rawEncoded);
-  if (
-    decoded.includes("\0") ||
-    decoded.includes("\\") ||
-    decoded.split("/").some((seg) => seg === "..") ||
-    decoded.length > 256
-  ) {
-    throw new VaultInputError("Invalid slug");
+const maybeServeDocumentView = (
+  c: Ctx,
+  doc: { slug: string; title: string; sha256: string; version: number; content: string },
+  kind: string,
+  extraMeta?: Record<string, unknown>,
+): Response | null => {
+  const view = c.req.query("view");
+  if (!view || view === "full") return null;
+  if (view !== "outline" && view !== "section") throw new VaultInputError("Invalid view");
+  const exp = c.req.query("expectedSha256")?.trim();
+  if (exp) {
+    if (!SHA_RE.test(exp)) throw new VaultInputError("Invalid expectedSha256");
+    if (exp.toLowerCase() !== doc.sha256.toLowerCase()) {
+      return c.json({ error: "Document changed since outline was fetched", currentSha256: doc.sha256, currentVersion: doc.version }, 409);
+    }
   }
+  if (view === "outline") {
+    return c.json({ outline: { kind, slug: doc.slug, title: doc.title, sha256: doc.sha256, version: doc.version, ...parseMarkdownOutline(doc.content, doc.sha256), ...extraMeta } });
+  }
+  const sec = readMarkdownSection(doc.content, {
+    sectionId: c.req.query("sectionId") ?? "",
+    offset: nq(c.req.query("offset"), "offset", 0),
+    maxBytes: nq(c.req.query("maxBytes"), "maxBytes", 1),
+  });
+  return sec ? c.json({ section: { kind, slug: doc.slug, sha256: doc.sha256, version: doc.version, ...sec } }) : c.json({ error: "Section not found" }, 404);
+}
+
+const validateVersionSlug = (rawEncoded: string): string => {
+  const decoded = safeDecodeURIComponent(rawEncoded);
+  if (decoded.includes("\0") || decoded.includes("\\") || decoded.split("/").some((s) => s === "..") || decoded.length > 256) throw new VaultInputError("Invalid slug");
   const clean = normalizeSlug(decoded);
   if (!clean) throw new VaultInputError("Invalid slug");
   return clean;
@@ -110,871 +157,296 @@ export function createApp(options: CreateAppOptions = {}) {
   const rateLimiter = createEdgeRateLimiter(options.rateLimit);
   const strictCors = createStrictCorsMiddleware<{ Bindings: AppBindings; Variables: AppVariables }>();
 
-  function makeBackgroundScheduler(c: { executionCtx: { waitUntil(promise: Promise<unknown>): void } }) {
-    const pending: Promise<unknown>[] = [];
-    const schedule = (p: Promise<unknown>) => {
-      const safe = p.catch(() => {});
-      try {
-        c.executionCtx.waitUntil(safe);
-      } catch {
-        pending.push(safe);
-      }
-    };
-    const flush = async () => {
-      if (pending.length > 0) await Promise.all(pending);
-    };
-    return { schedule, flush };
-  }
-
-  // Global hardened response headers on ALL routes & statuses (200/400/401/403/404/429/500).
-  app.use("*", async (c, next) => {
-    const isRootDoc = (c.req.method === "GET" || c.req.method === "HEAD") && c.req.path === "/";
-    if (isRootDoc) {
-      c.set("cspNonce", createCspNonce());
-    }
-    await next();
-    const isDashboard = isRootDoc && c.res.status < 400;
-    applySecurityHeaders(c.res.headers, {
-      dashboardNonce: isDashboard ? c.get("cspNonce") : undefined,
-      isShare: c.req.path.startsWith("/c/"),
-    });
+  const nf = (c: Ctx) => c.json({ error: "Not found" }, 404);
+  const bad = (c: Ctx, error: string) => c.json({ error }, 400);
+  const aud = (c: Ctx, action: string, resource = "") => ({ actor: c.get("auth").actor, action, resource });
+  const envOf = (c: Ctx) => c.env as VaultEnv;
+  const q = (c: Ctx, k: string) => c.req.query(k);
+  const lim = (c: Ctx, d = 100) => Number(q(c, "limit") || d);
+  const rl429 = (c: Ctx, error: string, retryAfterSeconds: number) =>
+    c.json({ error, retryAfterSeconds }, 429, { "Retry-After": String(retryAfterSeconds), "Cache-Control": "no-store" });
+  const govQ = (c: Ctx) => ({
+    query: q(c, "q"), project: q(c, "project") ?? q(c, "projectSlug"), status: q(c, "status"),
+    includeInactive: bq(q(c, "includeInactive") ?? q(c, "includeOutdated")), includeCrossProject: bq(q(c, "includeCrossProject")), limit: lim(c),
   });
+  const bgOf = (c: Ctx) => {
+    const pending: Promise<unknown>[] = [];
+    return {
+      schedule: (p: Promise<unknown>) => { const safe = p.catch(() => {}); try { c.executionCtx.waitUntil(safe); } catch { pending.push(safe); } },
+      flush: async () => { if (pending.length) await Promise.all(pending); },
+    };
+  };
 
+  app.use("*", async (c, next) => {
+    const isRoot = (c.req.method === "GET" || c.req.method === "HEAD") && c.req.path === "/";
+    if (isRoot) c.set("cspNonce", createCspNonce());
+    await next();
+    applySecurityHeaders(c.res.headers, { dashboardNonce: isRoot && c.res.status < 400 ? c.get("cspNonce") : undefined, isShare: c.req.path.startsWith("/c/") });
+  });
   app.use("/api/*", strictCors);
   app.use("/mcp", strictCors);
 
   app.get("/", (c) => {
     const nonce = c.get("cspNonce") || createCspNonce();
     c.set("cspNonce", nonce);
-    const html = applyNonceToHtml(
-      renderDashboardHtml(c.env.VAULT_NAME || "Open Agent Vault"),
-      nonce,
-    );
-    return c.html(html);
+    return c.html(applyNonceToHtml(renderDashboardHtml(c.env.VAULT_NAME || "Open Agent Vault"), nonce));
   });
+  app.get("/api/health", (c) => c.json({ ok: true, service: c.env.VAULT_NAME || "open-agent-vault", version: "0.1.0", authConfigured: Boolean(c.env.VAULT_API_KEY) }));
 
-  app.get("/api/health", (c) => {
-    return c.json({
-      ok: true,
-      service: c.env.VAULT_NAME || "open-agent-vault",
-      version: "0.1.0",
-      authConfigured: Boolean(c.env.VAULT_API_KEY),
-    });
-  });
-
-  // Public revocable read-only share endpoint for any web/CLI AI (ChatGPT, Gemini, Claude, curl).
   app.get("/c/:token", async (c) => {
     const blocked = await rateLimiter.checkBlocked(c.req.raw, "share");
-    if (blocked) {
-      return c.json(
-        { error: "Too many invalid share requests", retryAfterSeconds: blocked.retryAfterSeconds },
-        429,
-        { "Retry-After": String(blocked.retryAfterSeconds), "Cache-Control": "no-store" },
-      );
-    }
-
-    const bg = makeBackgroundScheduler(c);
-    const token = c.req.param("token");
-    if (!isValidShareToken(token)) {
-      const fail = await rateLimiter.recordFailure(c.req.raw, "share", c.env.VAULT_DB, bg.schedule);
+    if (blocked) return rl429(c, "Too many invalid share requests", blocked.retryAfterSeconds);
+    const bg = bgOf(c), token = c.req.param("token");
+    const failShare = async () => {
+      const f = await rateLimiter.recordFailure(c.req.raw, "share", c.env.VAULT_DB, bg.schedule);
       await bg.flush();
-      if (fail.alreadyBlocked) {
-        return c.json(
-          { error: "Too many invalid share requests", retryAfterSeconds: fail.retryAfterSeconds },
-          429,
-          { "Retry-After": String(fail.retryAfterSeconds), "Cache-Control": "no-store" },
-        );
-      }
-      return c.json({ error: "Not found" }, 404);
-    }
+      return f.alreadyBlocked ? rl429(c, "Too many invalid share requests", f.retryAfterSeconds) : nf(c);
+    };
+    if (!isValidShareToken(token)) return failShare();
     await ensureSchema(c.env.VAULT_DB);
-    const ctx = await getSharedContextByToken(c.env as VaultEnv, token);
-    if (!ctx) {
-      const fail = await rateLimiter.recordFailure(c.req.raw, "share", c.env.VAULT_DB, bg.schedule);
-      await bg.flush();
-      if (fail.alreadyBlocked) {
-        return c.json(
-          { error: "Too many invalid share requests", retryAfterSeconds: fail.retryAfterSeconds },
-          429,
-          { "Retry-After": String(fail.retryAfterSeconds), "Cache-Control": "no-store" },
-        );
-      }
-      return c.json({ error: "Not found" }, 404);
-    }
-
+    const ctx = await getSharedContextByToken(envOf(c), token);
+    if (!ctx) return failShare();
     c.header("Cache-Control", "no-store");
     c.header("X-Robots-Tag", "noindex, nofollow");
-    if (c.req.query("format") === "json") {
-      return c.json({ context: ctx });
-    }
-    return c.text(formatContextMarkdown(ctx), 200, {
-      "Content-Type": "text/markdown; charset=utf-8",
-    });
+    return q(c, "format") === "json" ? c.json({ context: ctx }) : c.text(formatContextMarkdown(ctx), 200, { "Content-Type": "text/markdown; charset=utf-8" });
   });
 
-  // Bearer token guard supporting master VAULT_API_KEY (admin) and scoped api_tokens.
-  const requireAuth: MiddlewareHandler<{ Bindings: AppBindings; Variables: AppVariables }> = async (
-    c,
-    next,
-  ) => {
+  const requireAuth: MiddlewareHandler<{ Bindings: AppBindings; Variables: AppVariables }> = async (c, next) => {
     const expected = c.env.VAULT_API_KEY;
-    if (!expected) {
-      return c.json(
-        { error: "VAULT_API_KEY secret is not configured on this Worker" },
-        503,
-      );
-    }
-
-    // Pre-D1 rate-limit short-circuit (0 D1/R2 subrequests when locked).
+    if (!expected) return c.json({ error: "VAULT_API_KEY secret is not configured on this Worker" }, 503);
     const blocked = await rateLimiter.checkBlocked(c.req.raw, "auth");
-    if (blocked) {
-      return c.json(
-        { error: "Too many failed authentication attempts", retryAfterSeconds: blocked.retryAfterSeconds },
-        429,
-        { "Retry-After": String(blocked.retryAfterSeconds), "Cache-Control": "no-store" },
-      );
-    }
-
-    const bg = makeBackgroundScheduler(c);
+    if (blocked) return rl429(c, "Too many failed authentication attempts", blocked.retryAfterSeconds);
+    const bg = bgOf(c);
     const failAuth = async () => {
-      const fail = await rateLimiter.recordFailure(c.req.raw, "auth", c.env.VAULT_DB, bg.schedule);
+      const f = await rateLimiter.recordFailure(c.req.raw, "auth", c.env.VAULT_DB, bg.schedule);
       await bg.flush();
-      if (fail.alreadyBlocked) {
-        return c.json(
-          { error: "Too many failed authentication attempts", retryAfterSeconds: fail.retryAfterSeconds },
-          429,
-          { "Retry-After": String(fail.retryAfterSeconds), "Cache-Control": "no-store" },
-        );
-      }
-      return c.json({ error: "Unauthorized" }, 401);
+      return f.alreadyBlocked ? rl429(c, "Too many failed authentication attempts", f.retryAfterSeconds) : c.json({ error: "Unauthorized" }, 401);
     };
-
     const provided = extractBearerToken(c.req.header("Authorization"));
-    if (!provided) {
-      return failAuth();
-    }
-    if (await timingSafeEqualStrings(provided, expected)) {
-      await rateLimiter.resetOnSuccess(c.req.raw, "auth");
-      c.set("auth", { actor: "master", scopes: ["admin"] });
-      await next();
-      return;
-    }
-    if (provided.startsWith("oav_")) {
-      await ensureSchema(c.env.VAULT_DB);
-      const principal = await authenticateScopedToken(c.env as VaultEnv, provided);
-      if (principal) {
-        await rateLimiter.resetOnSuccess(c.req.raw, "auth");
-        c.set("auth", principal);
-        await next();
-        return;
-      }
-    }
-    return failAuth();
-  };
-
-  function checkScope(
-    c: { get: (k: "auth") => AuthPrincipal; json: (body: unknown, status: 403) => Response },
-    required: string,
-  ): Response | null {
-    const auth = c.get("auth");
-    if (!hasScope(auth.scopes, required)) {
-      return c.json({ error: "Forbidden: insufficient token scope" }, 403);
-    }
-    return null;
-  }
-
-  app.use("/api/*", async (c, next) =>
-    c.req.path === "/api/health" ? next() : requireAuth(c, next),
-  );
-  app.use("/mcp", requireAuth);
-
-  // Bootstrap D1 schema once per isolate after auth succeeds so unauthenticated traffic never hits D1.
-  const ensureDb: MiddlewareHandler<{ Bindings: AppBindings; Variables: AppVariables }> = async (
-    c,
-    next,
-  ) => {
+    if (!provided) return failAuth();
+    let principal: AuthPrincipal | null = null;
+    if (await timingSafeEqualStrings(provided, expected)) principal = { actor: "master", scopes: ["admin"] };
+    else if (provided.startsWith("oav_")) { await ensureSchema(c.env.VAULT_DB); principal = await authenticateScopedToken(envOf(c), provided); }
+    if (!principal) return failAuth();
+    await rateLimiter.resetOnSuccess(c.req.raw, "auth");
+    c.set("auth", principal);
     await ensureSchema(c.env.VAULT_DB);
     await next();
   };
-  app.use("/api/*", async (c, next) =>
-    c.req.path === "/api/health" ? next() : ensureDb(c, next),
-  );
-  app.use("/mcp", ensureDb);
 
-  // Default scope guard across /api/* (fine-grained project/admin/webhook checks also enforced per route).
+  app.use("/api/*", async (c, next) => (c.req.path === "/api/health" ? next() : requireAuth(c, next)));
+  app.use("/mcp", requireAuth);
+
   app.use("/api/*", async (c, next) => {
-    if (c.req.path === "/api/health") return next();
-    const path = c.req.path;
-    const method = c.req.method;
-    if (path.startsWith("/api/tokens") || path.startsWith("/api/audit")) {
-      const denied = checkScope(c, "admin");
-      if (denied) return denied;
-    } else if (path === "/api/ingress/webhook") {
-      const denied = checkScope(c, "webhook");
-      if (denied) return denied;
-    } else if (path.startsWith("/api/projects/")) {
+    const path = c.req.path, method = c.req.method;
+    if (path === "/api/health") return next();
+    let reqScope = "write";
+    if (path.startsWith("/api/tokens") || path.startsWith("/api/audit")) reqScope = "admin";
+    else if (path === "/api/ingress/webhook") reqScope = "webhook";
+    else if (path.startsWith("/api/projects/")) {
       const seg = path.slice("/api/projects/".length).split("/")[0] || "";
-      if (seg === "search") {
-        const proj = c.req.query("project");
-        const reqScope = proj ? `project:${proj}:read` : "read";
-        const denied = checkScope(c, reqScope);
-        if (denied) return denied;
-      } else if (seg) {
-        const mode = method === "GET" || path.endsWith("/pull") ? "read" : "write";
-        const denied = checkScope(c, `project:${safeDecodeURIComponent(seg)}:${mode}`);
-        if (denied) return denied;
-      }
-    } else if (method === "GET" || path === "/api/sync/pull" || path === "/api/export/blobs") {
-      const denied = checkScope(c, "read");
-      if (denied) return denied;
-    } else {
-      const denied = checkScope(c, "write");
-      if (denied) return denied;
+      if (seg === "search") { const p = q(c, "project"); reqScope = p ? `project:${p}:read` : "read"; }
+      else if (seg) reqScope = `project:${safeDecodeURIComponent(seg)}:${method === "GET" || (method === "POST" && path.endsWith("/pull")) ? "read" : "write"}`;
+    } else if (method === "GET" || (method === "POST" && (path === "/api/sync/pull" || path === "/api/export/blobs" || path === "/api/memories/reconcile" || path === "/api/contexts/reconcile"))) {
+      reqScope = "read";
     }
+    if (!hasScope(c.get("auth").scopes, reqScope)) return c.json({ error: "Forbidden: insufficient token scope" }, 403);
     await next();
   });
 
   app.get("/api/summary", async (c) => {
-    const summary = await getVaultSummary(c.env as VaultEnv);
     const auth = c.get("auth");
-    return c.json({
-      ...summary,
-      principal: {
-        actor: auth.actor,
-        scopes: auth.scopes,
-        isAdmin: hasScope(auth.scopes, "admin"),
-      },
-    });
+    return c.json({ ...(await getVaultSummary(envOf(c))), principal: { actor: auth.actor, scopes: auth.scopes, isAdmin: hasScope(auth.scopes, "admin") } });
   });
-
-  app.get("/api/insights", async (c) => {
-    const insights = await getVaultInsights(c.env as VaultEnv, c.get("auth"), {
-      days: c.req.query("days"),
-    });
-    return c.json(insights);
-  });
-
+  app.get("/api/insights", async (c) => c.json(await getVaultInsights(envOf(c), c.get("auth"), { days: q(c, "days") })));
   app.post("/api/telemetry", async (c) => {
-    const contentLength = c.req.header("Content-Length");
-    const declaredLen = contentLength ? Number(contentLength) : 0;
-    if (Number.isFinite(declaredLen) && declaredLen > 16_384) {
-      throw new VaultPayloadTooLargeError("Telemetry payload exceeds 16 KB limit");
-    }
-    const rawBody = await c.req.text();
-    const res = await ingestTelemetryEvents(
-      c.env as VaultEnv,
-      rawBody,
-      contentLength,
-      c.get("auth").actor,
-    );
-    return c.json(res);
+    const cl = c.req.header("Content-Length"), n = cl ? Number(cl) : 0;
+    if (Number.isFinite(n) && n > 16_384) throw new VaultPayloadTooLargeError("Telemetry payload exceeds 16 KB limit");
+    return c.json(await ingestTelemetryEvents(envOf(c), await c.req.text(), cl, c.get("auth").actor));
   });
-
-  app.get("/api/export/bundle", async (c) => {
-    const inc = c.req.query("includeProjects");
-    const manifest = c.req.query("manifestOnly");
-    const bundle = await exportVaultBundle(c.env as VaultEnv, {
-      includeProjects: inc === "1" || inc === "true",
-      manifestOnly: manifest === "1" || manifest === "true",
-    });
-    return c.json(bundle);
-  });
-
-  app.post("/api/export/blobs", async (c) => {
-    const body = await c.req.json<{ keys?: string[] }>();
-    const blobs = await exportVaultBlobs(c.env as VaultEnv, body.keys ?? []);
-    return c.json({ blobs });
-  });
+  app.get("/api/export/bundle", async (c) => c.json(await exportVaultBundle(envOf(c), { includeProjects: bq(q(c, "includeProjects")), manifestOnly: bq(q(c, "manifestOnly")) })));
+  app.post("/api/export/blobs", async (c) => c.json({ blobs: await exportVaultBlobs(envOf(c), (await c.req.json<{ keys?: string[] }>()).keys ?? []) }));
 
   app.get("/api/items", async (c) => {
-    const kindParam = c.req.query("kind");
-    if (kindParam && !isKind(kindParam)) {
-      return c.json({ error: "Invalid kind (expected skill, rule, or knowledge)" }, 400);
-    }
-    const compactParam = c.req.query("compact");
-    const items = await listVaultItems(c.env as VaultEnv, {
-      kind: isKind(kindParam) ? kindParam : undefined,
-      query: c.req.query("q"),
-      limit: Number(c.req.query("limit") || 100),
-      compact: compactParam === "1" || compactParam === "true",
-    });
-    return c.json({ items });
+    const kind = q(c, "kind");
+    if (kind && !isKind(kind)) return bad(c, "Invalid kind (expected skill, rule, or knowledge)");
+    return c.json({ items: await listVaultItems(envOf(c), { kind: isKind(kind) ? kind : undefined, query: q(c, "q"), limit: lim(c), compact: bq(q(c, "compact")) }) });
   });
-
   app.get("/api/items/:kind/:slug{.+}", async (c) => {
-    const kind = c.req.param("kind");
-    const slug = safeDecodeURIComponent(c.req.param("slug"));
-    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
-    const item = await getVaultItem(c.env as VaultEnv, kind, slug);
-    if (!item) return c.json({ error: "Not found" }, 404);
-    return c.json({ item });
+    const kind = c.req.param("kind"), slug = safeDecodeURIComponent(c.req.param("slug"));
+    if (!isKind(kind)) return bad(c, "Invalid kind");
+    const item = await getVaultItem(envOf(c), kind, slug);
+    return item ? (maybeServeDocumentView(c, item, kind) ?? c.json({ item })) : nf(c);
   });
-
   app.put("/api/items/:kind/:slug{.+}", async (c) => {
-    const kind = c.req.param("kind");
-    const slug = safeDecodeURIComponent(c.req.param("slug"));
-    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
-
-    const body = await c.req.json<{
-      title?: string;
-      content?: string;
-      targetPath?: string;
-      tags?: string[];
-      sourceDevice?: string;
-      allowSecrets?: boolean;
-      expectedSha256?: string;
-      force?: boolean;
-    }>();
-
-    if (typeof body.content !== "string") {
-      return c.json({ error: "content (string) is required" }, 400);
-    }
-    assertNoSecrets(body.content, body.allowSecrets, "Upload blocked: secret patterns detected");
-
-    const result = await upsertVaultItem(c.env as VaultEnv, {
-      kind,
-      slug,
-      title: body.title,
-      content: body.content,
-      targetPath: body.targetPath,
-      tags: body.tags,
-      sourceDevice: body.sourceDevice,
-      expectedSha256: body.expectedSha256,
-      force: body.force,
-      audit: {
-        actor: c.get("auth").actor,
-        action: "item.upsert",
-        resource: `${kind}/${slug}`,
-      },
-    });
-    return c.json(result);
+    const kind = c.req.param("kind"), slug = safeDecodeURIComponent(c.req.param("slug"));
+    if (!isKind(kind)) return bad(c, "Invalid kind");
+    const b = await c.req.json<{ title?: string; content?: string; targetPath?: string; tags?: string[]; sourceDevice?: string; allowSecrets?: boolean; expectedSha256?: string; force?: boolean }>();
+    if (typeof b.content !== "string") return bad(c, "content (string) is required");
+    assertNoSecrets(b.content, b.allowSecrets, "Upload blocked: secret patterns detected");
+    return c.json(await upsertVaultItem(envOf(c), { kind, slug, title: b.title, content: b.content, targetPath: b.targetPath, tags: b.tags, sourceDevice: b.sourceDevice, expectedSha256: b.expectedSha256, force: b.force, audit: aud(c, "item.upsert", `${kind}/${slug}`) }));
   });
-
   app.delete("/api/items/:kind/:slug{.+}", async (c) => {
-    const kind = c.req.param("kind");
-    const slug = safeDecodeURIComponent(c.req.param("slug"));
-    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
-    const deleted = await deleteVaultItem(c.env as VaultEnv, kind, slug, {
-      actor: c.get("auth").actor,
-      action: "item.delete",
-      resource: `${kind}/${slug}`,
-    });
-    if (!deleted) return c.json({ error: "Not found" }, 404);
-    return c.json({ deleted: true });
+    const kind = c.req.param("kind"), slug = safeDecodeURIComponent(c.req.param("slug"));
+    if (!isKind(kind)) return bad(c, "Invalid kind");
+    return (await deleteVaultItem(envOf(c), kind, slug, aud(c, "item.delete", `${kind}/${slug}`))) ? c.json({ deleted: true }) : nf(c);
   });
 
   app.post("/api/sync/pull", async (c) => {
-    const body = await c.req.json<{
-      items?: Array<{ kind: VaultItemKind; slug: string }>;
-    }>();
-
-    const items = body.items ?? [];
-    if (!Array.isArray(items) || items.length === 0) {
-      return c.json({ error: "items array is required" }, 400);
-    }
-    if (items.length > 25) {
-      return c.json({ error: "Maximum 25 items per /api/sync/pull request" }, 400);
-    }
-
-    for (const entry of items) {
-      if (!isKind(entry?.kind) || typeof entry.slug !== "string" || !normalizeSlug(entry.slug)) {
-        return c.json({ error: "Each item requires valid kind and slug" }, 400);
-      }
-    }
-
-    const result = await batchGetVaultItems(c.env as VaultEnv, items);
-    return c.json(result);
+    const items = (await c.req.json<{ items?: Array<{ kind: VaultItemKind; slug: string }> }>()).items ?? [];
+    if (!Array.isArray(items) || !items.length) return bad(c, "items array is required");
+    if (items.length > 25) return bad(c, "Maximum 25 items per /api/sync/pull request");
+    for (const e of items) if (!isKind(e?.kind) || typeof e.slug !== "string" || !normalizeSlug(e.slug)) return bad(c, "Each item requires valid kind and slug");
+    return c.json(await batchGetVaultItems(envOf(c), items));
   });
-
   app.post("/api/sync/push", async (c) => {
-    const body = await c.req.json<{
-      device?: string;
-      allowSecrets?: boolean;
-      force?: boolean;
-      items?: Array<{
-        kind: VaultItemKind;
-        slug: string;
-        title?: string;
-        content: string;
-        targetPath?: string;
-        tags?: string[];
-        expectedSha256?: string;
-      }>;
-    }>();
-
-    const items = body.items ?? [];
-    if (!Array.isArray(items) || items.length === 0) {
-      return c.json({ error: "items array is required" }, 400);
+    const b = await c.req.json<{ device?: string; allowSecrets?: boolean; force?: boolean; items?: Array<{ kind: VaultItemKind; slug: string; title?: string; content: string; targetPath?: string; tags?: string[]; expectedSha256?: string }> }>();
+    const items = b.items ?? [];
+    if (!Array.isArray(items) || !items.length) return bad(c, "items array is required");
+    if (items.length > 20) return bad(c, "Batch size exceeds Free-tier safe limit of 20 items per request");
+    for (const e of items) {
+      if (!isKind(e?.kind) || typeof e.slug !== "string" || !normalizeSlug(e.slug) || typeof e.content !== "string") return bad(c, "Each item requires valid kind, slug, and content");
+      validateTargetPath(e.targetPath);
     }
-    if (items.length > 20) {
-      return c.json({ error: "Batch size exceeds Free-tier safe limit of 20 items per request" }, 400);
+    const device = b.device?.trim() || "cli", blocked: Array<{ slug: string; secrets: ReturnType<typeof scanForSecrets> }> = [], clean: typeof items = [];
+    for (const e of items) {
+      if (!b.allowSecrets) { const s = scanForSecrets(e.content); if (s.length) { blocked.push({ slug: e.slug, secrets: s }); continue; } }
+      clean.push(e);
     }
-
-    // Validate the entire batch before writing any item to R2/D1.
-    for (const entry of items) {
-      if (
-        !isKind(entry?.kind) ||
-        typeof entry.slug !== "string" ||
-        !normalizeSlug(entry.slug) ||
-        typeof entry.content !== "string"
-      ) {
-        return c.json({ error: "Each item requires valid kind, slug, and content" }, 400);
-      }
-      validateTargetPath(entry.targetPath);
-    }
-
-    const device = body.device?.trim() || "cli";
-    const blocked: Array<{ slug: string; secrets: ReturnType<typeof scanForSecrets> }> = [];
-    const cleanItems: typeof items = [];
-
-    for (const entry of items) {
-      if (!body.allowSecrets) {
-        const secrets = scanForSecrets(entry.content);
-        if (secrets.length > 0) {
-          blocked.push({ slug: entry.slug, secrets });
-          continue;
-        }
-      }
-      cleanItems.push(entry);
-    }
-
-    const { results, conflicts } = await batchUpsertVaultItems(c.env as VaultEnv, cleanItems, {
-      device,
-      force: Boolean(body.force),
-      blockedCount: blocked.length,
-    });
-
+    const { results, conflicts } = await batchUpsertVaultItems(envOf(c), clean, { device, force: Boolean(b.force), blockedCount: blocked.length });
     const updatedCount = results.filter((r) => !r.unchanged).length;
-    console.log(
-      JSON.stringify({
-        event: "vault_sync_push",
-        device,
-        updatedCount,
-        unchangedCount: results.length - updatedCount,
-        blockedCount: blocked.length,
-        conflictCount: conflicts.length,
-      }),
-    );
-
+    console.log(JSON.stringify({ event: "vault_sync_push", device, updatedCount, unchangedCount: results.length - updatedCount, blockedCount: blocked.length, conflictCount: conflicts.length }));
     return c.json({ results, blocked, conflicts });
   });
 
-  app.get("/api/memories", async (c) => {
-    const memories = await listMemories(c.env as VaultEnv, {
-      category: c.req.query("category"),
-      query: c.req.query("q"),
-      limit: Number(c.req.query("limit") || 100),
-    });
-    return c.json({ memories });
-  });
-
+  app.get("/api/memories", async (c) => c.json({ memories: await listMemories(envOf(c), { category: q(c, "category"), ...govQ(c) }) }));
+  app.post("/api/memories/reconcile", async (c) => c.json(await reconcileMemories(envOf(c), await readBoundedReconcileBody(c))));
   app.post("/api/memories", async (c) => {
-    const body = await c.req.json<{
-      content?: string;
-      category?: string;
-      tags?: string[];
-      sourceAgent?: string;
-      importance?: number;
-      allowSecrets?: boolean;
-    }>();
-    if (!body.content?.trim()) {
-      return c.json({ error: "content is required" }, 400);
-    }
-    assertNoSecrets(body.content, body.allowSecrets, "Save blocked: secret patterns detected");
-    const memory = await createMemory(c.env as VaultEnv, {
-      content: body.content,
-      category: body.category,
-      tags: body.tags,
-      sourceAgent: body.sourceAgent,
-      importance: body.importance,
-    });
-    return c.json({ memory }, 201);
+    const b = await c.req.json<{ content?: string; category?: string; tags?: string[]; sourceAgent?: string; importance?: number; projectSlug?: string; project?: string; status?: GovernanceStatus; supersededBy?: string; allowSecrets?: boolean }>();
+    if (!b.content?.trim()) return bad(c, "content is required");
+    assertNoSecrets(b.content, b.allowSecrets, SEC_BLK);
+    return c.json({ memory: await createMemory(envOf(c), { content: b.content, category: b.category, tags: b.tags, sourceAgent: b.sourceAgent, importance: b.importance, projectSlug: b.projectSlug ?? b.project, status: b.status, supersededBy: b.supersededBy, audit: aud(c, "memory.create") }) }, 201);
   });
-
-  app.delete("/api/memories/:id", async (c) => {
-    const deleted = await deleteMemory(c.env as VaultEnv, c.req.param("id"));
-    if (!deleted) return c.json({ error: "Not found" }, 404);
-    return c.json({ deleted: true });
+  app.patch("/api/memories/:id", async (c) => {
+    const id = c.req.param("id"), b = await c.req.json<Record<string, unknown>>();
+    const memory = await patchMemory(envOf(c), id, { status: b.status, projectSlug: b.projectSlug !== undefined ? b.projectSlug : b.project, supersededBy: b.supersededBy, content: b.content, category: b.category, tags: b.tags, importance: b.importance, verify: b.verify, allowSecrets: Boolean(b.allowSecrets) }, aud(c, "memory.patch", `memory/${id}`));
+    return memory ? c.json({ memory }) : nf(c);
   });
+  app.delete("/api/memories/:id", async (c) => (await deleteMemory(envOf(c), c.req.param("id"))) ? c.json({ deleted: true }) : nf(c));
 
-  app.get("/api/tasks", async (c) => {
-    const statusParam = c.req.query("status");
-    const tasks = await listTasks(c.env as VaultEnv, {
-      status: isTaskStatus(statusParam) ? statusParam : undefined,
-      project: c.req.query("project"),
-      query: c.req.query("q"),
-      limit: Number(c.req.query("limit") || 100),
-    });
-    return c.json({ tasks });
-  });
-
+  app.get("/api/tasks", async (c) => { const st = q(c, "status"); return c.json({ tasks: await listTasks(envOf(c), { status: isTaskStatus(st) ? st : undefined, project: q(c, "project"), query: q(c, "q"), limit: lim(c) }) }); });
   app.post("/api/tasks", async (c) => {
-    const body = await c.req.json<{
-      id?: string;
-      title?: string;
-      status?: TaskStatus;
-      notes?: string;
-      project?: string;
-      tags?: string[];
-      sourceAgent?: string;
-      allowSecrets?: boolean;
-    }>();
-    if (!body.title?.trim()) {
-      return c.json({ error: "title is required" }, 400);
-    }
-    assertNoSecrets(
-      [body.title, body.notes ?? ""].join("\n"),
-      body.allowSecrets,
-      "Save blocked: secret patterns detected",
-    );
-    const task = await upsertTask(c.env as VaultEnv, {
-      id: body.id,
-      title: body.title,
-      status: isTaskStatus(body.status) ? body.status : undefined,
-      notes: body.notes,
-      project: body.project,
-      tags: body.tags,
-      sourceAgent: body.sourceAgent,
-    });
-    return c.json({ task }, 201);
+    const b = await c.req.json<{ id?: string; title?: string; status?: TaskStatus; notes?: string; project?: string; tags?: string[]; sourceAgent?: string; allowSecrets?: boolean }>();
+    if (!b.title?.trim()) return bad(c, "title is required");
+    assertNoSecrets([b.title, b.notes ?? ""].join("\n"), b.allowSecrets, SEC_BLK);
+    return c.json({ task: await upsertTask(envOf(c), { id: b.id, title: b.title, status: isTaskStatus(b.status) ? b.status : undefined, notes: b.notes, project: b.project, tags: b.tags, sourceAgent: b.sourceAgent }) }, 201);
   });
+  app.delete("/api/tasks/:id", async (c) => (await deleteTask(envOf(c), c.req.param("id"))) ? c.json({ deleted: true }) : nf(c));
 
-  app.delete("/api/tasks/:id", async (c) => {
-    const deleted = await deleteTask(c.env as VaultEnv, c.req.param("id"));
-    if (!deleted) return c.json({ error: "Not found" }, 404);
-    return c.json({ deleted: true });
-  });
-
-  app.get("/api/projects", async (c) => {
-    const projects = await listProjects(c.env as VaultEnv, {
-      query: c.req.query("q"),
-      limit: Number(c.req.query("limit") || 100),
-    });
-    return c.json({ projects });
-  });
-
-  app.get("/api/projects/search", async (c) => {
-    const q = c.req.query("q") ?? "";
-    const files = await searchProjectFiles(c.env as VaultEnv, {
-      query: q,
-      project: c.req.query("project"),
-      limit: Number(c.req.query("limit") || 30),
-    });
-    return c.json({ files });
-  });
-
+  app.get("/api/projects", async (c) => c.json({ projects: await listProjects(envOf(c), { query: q(c, "q"), limit: lim(c) }) }));
+  app.get("/api/projects/search", async (c) => c.json({ files: await searchProjectFiles(envOf(c), { query: q(c, "q") ?? "", project: q(c, "project"), limit: lim(c, 30) }) }));
   app.get("/api/projects/:slug/file", async (c) => {
-    const relPath = c.req.query("path");
-    if (!relPath) return c.json({ error: "path query parameter is required" }, 400);
-    const file = await getProjectFile(c.env as VaultEnv, c.req.param("slug"), relPath);
-    if (!file) return c.json({ error: "Not found" }, 404);
-    return c.json({ file });
+    const p = q(c, "path");
+    if (!p) return bad(c, "path query parameter is required");
+    const file = await getProjectFile(envOf(c), c.req.param("slug"), p);
+    return file ? c.json({ file }) : nf(c);
   });
-
   app.post("/api/projects/:slug/sync", async (c) => {
-    const body = await c.req.json<{
-      name?: string;
-      description?: string;
-      rootPath?: string;
-      tags?: string[];
-      device?: string;
-      allowSecrets?: boolean;
-      files?: Array<{ relPath: string; content: string }>;
-      deletePaths?: string[];
-    }>();
-
-    if (!Array.isArray(body.files)) {
-      return c.json({ error: "files array is required" }, 400);
-    }
-
+    const b = await c.req.json<{ name?: string; description?: string; rootPath?: string; tags?: string[]; device?: string; allowSecrets?: boolean; files?: Array<{ relPath: string; content: string }>; deletePaths?: string[] }>();
+    if (!Array.isArray(b.files)) return bad(c, "files array is required");
     const slug = c.req.param("slug");
-    const result = await syncProjectFiles(c.env as VaultEnv, {
-      slug,
-      name: body.name,
-      description: body.description,
-      rootPath: body.rootPath,
-      tags: body.tags,
-      device: body.device,
-      allowSecrets: Boolean(body.allowSecrets),
-      files: body.files,
-      deletePaths: body.deletePaths,
-      audit: {
-        actor: c.get("auth").actor,
-        action: "project.sync",
-        resource: `project/${slug}`,
-      },
-    });
-    return c.json(result);
+    return c.json(await syncProjectFiles(envOf(c), { slug, name: b.name, description: b.description, rootPath: b.rootPath, tags: b.tags, device: b.device, allowSecrets: Boolean(b.allowSecrets), files: b.files, deletePaths: b.deletePaths, audit: aud(c, "project.sync", `project/${slug}`) }));
   });
-
   app.post("/api/projects/:slug/pull", async (c) => {
-    const body = await c.req.json<{ paths?: string[] }>();
-    const paths = body.paths ?? [];
-    if (!Array.isArray(paths) || paths.length === 0) {
-      return c.json({ error: "paths array is required" }, 400);
-    }
-    if (paths.length > 25) {
-      return c.json({ error: "Maximum 25 paths per /api/projects/:slug/pull request" }, 400);
-    }
-    const result = await pullProjectFiles(c.env as VaultEnv, c.req.param("slug"), paths);
-    return c.json(result);
+    const paths = (await c.req.json<{ paths?: string[] }>()).paths ?? [];
+    if (!Array.isArray(paths) || !paths.length) return bad(c, "paths array is required");
+    if (paths.length > 25) return bad(c, "Maximum 25 paths per /api/projects/:slug/pull request");
+    return c.json(await pullProjectFiles(envOf(c), c.req.param("slug"), paths));
   });
+  app.get("/api/projects/:slug", async (c) => { const r = await getProject(envOf(c), c.req.param("slug"), { compact: bq(q(c, "compact")) }); return r ? c.json(r) : nf(c); });
+  app.delete("/api/projects/:slug", async (c) => { const slug = c.req.param("slug"); return (await deleteProject(envOf(c), slug, aud(c, "project.delete", `project/${slug}`))) ? c.json({ deleted: true }) : nf(c); });
 
-  app.get("/api/projects/:slug", async (c) => {
-    const compact = c.req.query("compact") === "1" || c.req.query("compact") === "true";
-    const result = await getProject(c.env as VaultEnv, c.req.param("slug"), { compact });
-    if (!result) return c.json({ error: "Not found" }, 404);
-    return c.json(result);
-  });
-
-  app.delete("/api/projects/:slug", async (c) => {
-    const slug = c.req.param("slug");
-    const deleted = await deleteProject(c.env as VaultEnv, slug, {
-      actor: c.get("auth").actor,
-      action: "project.delete",
-      resource: `project/${slug}`,
-    });
-    if (!deleted) return c.json({ error: "Not found" }, 404);
-    return c.json({ deleted: true });
-  });
-
-  app.get("/api/contexts", async (c) => {
-    const contexts = await listContexts(c.env as VaultEnv, {
-      query: c.req.query("q"),
-      project: c.req.query("project"),
-      sourceAgent: c.req.query("agent"),
-      limit: Number(c.req.query("limit") || 100),
-    });
-    return c.json({ contexts });
-  });
-
+  app.get("/api/contexts", async (c) => c.json({ contexts: await listContexts(envOf(c), { sourceAgent: q(c, "agent"), ...govQ(c) }) }));
+  app.post("/api/contexts/reconcile", async (c) => c.json(await reconcileContexts(envOf(c), await readBoundedReconcileBody(c))));
   app.get("/api/contexts/:slug", async (c) => {
-    const ctx = await getContext(c.env as VaultEnv, c.req.param("slug"));
-    if (!ctx) return c.json({ error: "Not found" }, 404);
-    if (c.req.query("format") === "markdown") {
-      return c.text(formatContextMarkdown(ctx), 200, {
-        "Content-Type": "text/markdown; charset=utf-8",
-      });
-    }
-    return c.json({ context: ctx });
+    const ctx = await getContext(envOf(c), c.req.param("slug"), { project: q(c, "project") ?? q(c, "projectSlug") });
+    if (!ctx) return nf(c);
+    const v = maybeServeDocumentView(c, ctx, "context", { status: ctx.status, project: ctx.project, scopeStatus: ctx.scopeStatus, canAuthorizeAction: ctx.canAuthorizeAction, referenceOnly: ctx.referenceOnly, analogyOnly: ctx.analogyOnly });
+    return v ?? (q(c, "format") === "markdown" ? c.text(formatContextMarkdown(ctx), 200, { "Content-Type": "text/markdown; charset=utf-8" }) : c.json({ context: ctx }));
   });
-
   app.put("/api/contexts/:slug", async (c) => {
-    const body = await c.req.json<{
-      title?: string;
-      summary?: string;
-      content?: string;
-      append?: boolean;
-      project?: string;
-      sourceAgent?: string;
-      tags?: string[];
-      expectedSha256?: string;
-      force?: boolean;
-      allowSecrets?: boolean;
-    }>();
-
+    const b = await c.req.json<{ title?: string; summary?: string; content?: string; append?: boolean; project?: string; projectSlug?: string; sourceAgent?: string; tags?: string[]; expectedSha256?: string; force?: boolean; allowSecrets?: boolean; status?: GovernanceStatus; supersededBy?: string }>();
     const slug = c.req.param("slug");
-    const result = await upsertContext(c.env as VaultEnv, {
-      slug,
-      title: body.title,
-      summary: body.summary,
-      content: body.content ?? "",
-      append: Boolean(body.append),
-      project: body.project,
-      sourceAgent: body.sourceAgent,
-      tags: body.tags,
-      expectedSha256: body.expectedSha256,
-      force: Boolean(body.force),
-      allowSecrets: Boolean(body.allowSecrets),
-      audit: {
-        actor: c.get("auth").actor,
-        action: "context.upsert",
-        resource: `context/${slug}`,
-      },
-    });
-    if (result.conflict) {
-      return c.json(result, 409);
-    }
-    return c.json(result);
+    const r = await upsertContext(envOf(c), { slug, title: b.title, summary: b.summary, content: b.content ?? "", append: Boolean(b.append), project: b.project ?? b.projectSlug, sourceAgent: b.sourceAgent, tags: b.tags, expectedSha256: b.expectedSha256, force: Boolean(b.force), allowSecrets: Boolean(b.allowSecrets), status: b.status, supersededBy: b.supersededBy, audit: aud(c, "context.upsert", `context/${slug}`) });
+    return r.conflict ? c.json(r, 409) : c.json(r);
   });
-
-  app.post("/api/contexts/:slug/share", async (c) => {
-    const shared = await createContextShare(c.env as VaultEnv, c.req.param("slug"));
-    if (!shared) return c.json({ error: "Not found" }, 404);
-    return c.json({ ...shared, sharePath: `/c/${shared.token}` });
+  app.patch("/api/contexts/:slug", async (c) => {
+    const slug = c.req.param("slug"), b = await c.req.json<Record<string, unknown>>();
+    const context = await patchContext(envOf(c), slug, { status: b.status, project: b.project !== undefined ? b.project : b.projectSlug, supersededBy: b.supersededBy, verify: b.verify }, aud(c, "context.patch", `context/${slug}`));
+    return context ? c.json({ context }) : nf(c);
   });
-
-  app.delete("/api/contexts/:slug/share", async (c) => {
-    const revoked = await revokeContextShare(c.env as VaultEnv, c.req.param("slug"));
-    if (!revoked) return c.json({ error: "Not found" }, 404);
-    return c.json({ revoked: true });
+  app.post("/api/feedback", async (c) => {
+    const b = await c.req.json<Record<string, unknown>>();
+    const r = await recordGovernanceFeedback(envOf(c), { kind: b.kind, id: b.id, outcome: b.outcome, verify: b.verify, supersededBy: b.supersededBy }, { actor: c.get("auth").actor });
+    return r ? c.json(r) : nf(c);
   });
+  app.post("/api/contexts/:slug/share", async (c) => { const s = await createContextShare(envOf(c), c.req.param("slug")); return s ? c.json({ ...s, sharePath: `/c/${s.token}` }) : nf(c); });
+  app.delete("/api/contexts/:slug/share", async (c) => (await revokeContextShare(envOf(c), c.req.param("slug"))) ? c.json({ revoked: true }) : nf(c));
+  app.delete("/api/contexts/:slug", async (c) => { const slug = c.req.param("slug"); return (await deleteContext(envOf(c), slug, aud(c, "context.delete", `context/${slug}`))) ? c.json({ deleted: true }) : nf(c); });
 
-  app.delete("/api/contexts/:slug", async (c) => {
-    const slug = c.req.param("slug");
-    const deleted = await deleteContext(c.env as VaultEnv, slug, {
-      actor: c.get("auth").actor,
-      action: "context.delete",
-      resource: `context/${slug}`,
-    });
-    if (!deleted) return c.json({ error: "Not found" }, 404);
-    return c.json({ deleted: true });
-  });
-
-  // --- v2/v3 Platform: Version History (+ Snapshot Read), Audit Logs, Scoped Tokens, Webhook ---
   app.get("/api/versions/:kind/*", async (c) => {
     const kind = c.req.param("kind");
-    if (!isKind(kind)) return c.json({ error: "Invalid kind" }, 400);
-
-    const prefix = `/api/versions/${kind}/`;
-    const tail = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : "";
-    if (!tail) return c.json({ error: "Invalid slug" }, 400);
-
-    const segments = tail.split("/");
-    if (segments.some((s) => s.length === 0)) {
-      return c.json({ error: "Invalid version path" }, 400);
-    }
-
-    if (segments.length === 1) {
-      const slug = validateVersionSlug(segments[0]!);
-      const versions = await listItemVersions(c.env as VaultEnv, kind, slug);
-      return c.json({ versions });
-    }
-
-    const last = segments[segments.length - 1]!;
-    const headSegments = segments.slice(0, -1);
-
+    if (!isKind(kind)) return bad(c, "Invalid kind");
+    const prefix = `/api/versions/${kind}/`, tail = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : "";
+    if (!tail) return bad(c, "Invalid slug");
+    const segs = tail.split("/");
+    if (segs.some((s) => !s.length)) return bad(c, "Invalid version path");
+    if (segs.length === 1) return c.json({ versions: await listItemVersions(envOf(c), kind, validateVersionSlug(segs[0]!)) });
+    const last = segs[segs.length - 1]!, head = segs.slice(0, -1);
     if (/^[1-9]\d{0,8}$/.test(last)) {
-      const slug = validateVersionSlug(headSegments.join("/"));
-      const version = Number(last);
-      const snap = await getVaultItemVersion(c.env as VaultEnv, kind, slug, version);
-      if (!snap) return c.json({ error: "Version not found" }, 404);
-      return c.json({ version: snap });
+      const snap = await getVaultItemVersion(envOf(c), kind, validateVersionSlug(head.join("/")), Number(last));
+      return snap ? c.json({ version: snap }) : c.json({ error: "Version not found" }, 404);
     }
-
-    const looksLikeUnencodedPathSlug =
-      !/^[-+]?\d+(?:\.\d+)?$/.test(last) &&
-      last.includes(".") &&
-      !headSegments.some((s) => s.includes(".") || /%2f/i.test(s));
-    if (looksLikeUnencodedPathSlug) {
-      const slug = validateVersionSlug(tail);
-      const versions = await listItemVersions(c.env as VaultEnv, kind, slug);
-      return c.json({ versions });
+    if (!/^[-+]?\d+(?:\.\d+)?$/.test(last) && last.includes(".") && !head.some((s) => s.includes(".") || /%2f/i.test(s))) {
+      return c.json({ versions: await listItemVersions(envOf(c), kind, validateVersionSlug(tail)) });
     }
-
-    return c.json({ error: "Invalid version (must be a positive integer)" }, 400);
+    return bad(c, "Invalid version (must be a positive integer)");
   });
-
   app.post("/api/versions/:kind/*", async (c) => {
-    const match = /^\/api\/versions\/(skill|rule|knowledge)\/(.+)\/([1-9]\d{0,8})\/revert$/.exec(
-      c.req.path,
-    );
-    if (!match) {
-      return c.json(
-        { error: "Invalid revert path (expected /api/versions/:kind/:slug/:version/revert)" },
-        400,
-      );
-    }
-    const kind = match[1] as VaultItemKind;
-    const slug = validateVersionSlug(match[2]!);
-    const version = Number(match[3]);
-    const reverted = await revertItemToVersion(
-      c.env as VaultEnv,
-      kind,
-      slug,
-      version,
-      c.get("auth").actor,
-    );
-    if (!reverted) return c.json({ error: "Version not found" }, 404);
-    return c.json(reverted);
+    const m = /^\/api\/versions\/(skill|rule|knowledge)\/(.+)\/([1-9]\d{0,8})\/revert$/.exec(c.req.path);
+    if (!m) return bad(c, "Invalid revert path (expected /api/versions/:kind/:slug/:version/revert)");
+    const reverted = await revertItemToVersion(envOf(c), m[1] as VaultItemKind, validateVersionSlug(m[2]!), Number(m[3]), c.get("auth").actor);
+    return reverted ? c.json(reverted) : c.json({ error: "Version not found" }, 404);
   });
 
-  app.get("/api/audit", async (c) => {
-    const logs = await listAuditLogs(c.env as VaultEnv, {
-      limit: Number(c.req.query("limit") || 50),
-      action: c.req.query("action"),
-      actor: c.req.query("actor"),
-    });
-    return c.json({ logs });
-  });
-
-  app.post("/api/tokens", async (c) => {
-    const body = await c.req.json<{ name?: string; scopes?: string[] }>();
-    const created = await createApiToken(c.env as VaultEnv, {
-      name: body.name ?? "",
-      scopes: body.scopes ?? [],
-      actor: c.get("auth").actor,
-    });
-    return c.json(created, 201);
-  });
-
-  app.get("/api/tokens", async (c) => {
-    const tokens = await listApiTokens(c.env as VaultEnv);
-    return c.json({ tokens });
-  });
-
+  app.get("/api/audit", async (c) => c.json({ logs: await listAuditLogs(envOf(c), { limit: lim(c, 50), action: q(c, "action"), actor: q(c, "actor") }) }));
+  app.post("/api/tokens", async (c) => { const b = await c.req.json<{ name?: string; scopes?: string[] }>(); return c.json(await createApiToken(envOf(c), { name: b.name ?? "", scopes: b.scopes ?? [], actor: c.get("auth").actor }), 201); });
+  app.get("/api/tokens", async (c) => c.json({ tokens: await listApiTokens(envOf(c)) }));
   app.delete("/api/tokens/:id", async (c) => {
     const id = c.req.param("id");
-    const revoked = await revokeApiToken(c.env as VaultEnv, id);
-    if (!revoked) return c.json({ error: "Not found" }, 404);
-    await recordAudit(c.env as VaultEnv, {
-      actor: c.get("auth").actor,
-      action: "token.revoke",
-      resource: `token/${id}`,
-    });
+    if (!(await revokeApiToken(envOf(c), id))) return nf(c);
+    await recordAudit(envOf(c), aud(c, "token.revoke", `token/${id}`));
     return c.json({ revoked: true });
   });
-
   app.post("/api/ingress/webhook", async (c) => {
-    const payload = await c.req.json<Record<string, unknown>>();
-    const res = await handleWebhookIngress(c.env as VaultEnv, payload, c.get("auth").actor);
-    if (res.challenge !== undefined) {
-      return c.json({ challenge: res.challenge }, 200);
-    }
-    return c.json(res, 201);
+    const r = await handleWebhookIngress(envOf(c), await c.req.json<Record<string, unknown>>(), c.get("auth").actor);
+    return r.challenge !== undefined ? c.json({ challenge: r.challenge }, 200) : c.json(r, 201);
   });
-
   app.post("/mcp", async (c) => {
-    const payload = await c.req.json();
-    const bg = makeBackgroundScheduler(c);
-    const response = await handleMcpRequest(c.env as VaultEnv, payload, c.get("auth"), {
-      waitUntil: bg.schedule,
-    });
+    const bg = bgOf(c);
+    const response = await handleMcpRequest(envOf(c), await c.req.json(), c.get("auth"), { waitUntil: bg.schedule });
     await bg.flush();
-    if (response === null) {
-      return c.body(null, 202);
-    }
-    return c.json(response);
+    return response === null ? c.body(null, 202) : c.json(response);
   });
 
   app.onError((err, c) => {
     let res: Response;
-    if (err instanceof VaultPayloadTooLargeError) {
-      res = c.json({ error: err.message }, 413);
-    } else if (err instanceof VaultInputError) {
-      res = c.json({ error: err.message }, 400);
-    } else if (err instanceof VaultSecretError) {
-      res = c.json({ error: err.message, secrets: err.secrets }, 422);
-    } else if (err instanceof VaultConflictError) {
-      res = c.json(
-        {
-          error: err.message,
-          conflict: {
-            kind: err.kind,
-            slug: err.slug,
-            currentSha256: err.currentSha256,
-            currentVersion: err.currentVersion,
-          },
-        },
-        409,
-      );
-    } else if (err instanceof VaultStorageError) {
-      console.error(JSON.stringify({ event: "storage_error", message: err.message }));
-      res = c.json({ error: err.message }, 502);
-    } else {
-      console.error(JSON.stringify({ event: "unhandled_error", message: err.message }));
-      res = c.json({ error: "Internal server error" }, 500);
-    }
+    if (err instanceof VaultPayloadTooLargeError) res = c.json({ error: err.message }, 413);
+    else if (err instanceof VaultInputError) res = bad(c, err.message);
+    else if (err instanceof VaultSecretError) res = c.json({ error: err.message, secrets: err.secrets }, 422);
+    else if (err instanceof VaultConflictError) res = c.json({ error: err.message, conflict: { kind: err.kind, slug: err.slug, currentSha256: err.currentSha256, currentVersion: err.currentVersion } }, 409);
+    else if (err instanceof VaultStorageError) { console.error(JSON.stringify({ event: "storage_error", message: err.message })); res = c.json({ error: err.message }, 502); }
+    else { console.error(JSON.stringify({ event: "unhandled_error", message: err.message })); res = c.json({ error: "Internal server error" }, 500); }
     applySecurityHeaders(res.headers, { isShare: c.req.path.startsWith("/c/") });
     return res;
   });
@@ -983,5 +455,4 @@ export function createApp(options: CreateAppOptions = {}) {
 }
 
 const app = createApp();
-
 export default app;

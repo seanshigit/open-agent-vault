@@ -35,10 +35,14 @@ export const SAFE_SUBCOMMANDS = {
   insights: [],
   mcp: ["install", "status", "uninstall"],
   doctor: [],
-  hooks: ["install", "status", "uninstall", "run"],
+  hooks: ["install", "status", "uninstall", "run", "stop"],
   diff: [],
   resolve: [],
   upgrade: [],
+  outline: [],
+  section: [],
+  note: [],
+  feedback: [],
 };
 
 const VALID_MODES = new Set(["fast", "full", "noop"]);
@@ -630,9 +634,11 @@ export function buildInsightsData({
             trends: cloudInsights.trends,
             adoptionFunnel: cloudInsights.adoptionFunnel,
             mcpBreakdown: cloudInsights.mcpBreakdown,
+            ...(cloudInsights.governance ? { governance: cloudInsights.governance } : {}),
           }
         : {}),
     },
+    ...(cloudInsights?.governance ? { governance: cloudInsights.governance } : {}),
     local: {
       drift: localDrift,
       drivesCount,
@@ -693,6 +699,23 @@ export function formatInsightsMarkdown(report) {
       for (const s of report.cloud.adoptionFunnel) {
         lines.push(`| \`${s.capability}\` | ${s.adopted ? "yes" : "no"} | ${s.totalCount} | ${s.recentActivityCount} | ${s.previousActivityCount} |`);
       }
+    }
+    const gov = report.cloud.governance || report.governance;
+    if (gov) {
+      const m = gov.memoriesByStatus || { active: 0, pending_verification: 0, outdated: 0, archived: 0 };
+      const c = gov.contextsByStatus || { active: 0, pending_verification: 0, outdated: 0, archived: 0 };
+      const fb = gov.feedback || { totalUsed: 0, totalRejected: 0, adoptionRate: null };
+      const rateStr =
+        fb.adoptionRate !== null && fb.adoptionRate !== undefined && Number.isFinite(Number(fb.adoptionRate))
+          ? `${fb.adoptionRate}%`
+          : "—";
+      lines.push(
+        "",
+        "### Memory & Context Governance",
+        `- Memories: **${m.active ?? 0}** active, **${m.pending_verification ?? 0}** pending_verification, **${m.outdated ?? 0}** outdated, **${m.archived ?? 0}** archived`,
+        `- Contexts: **${c.active ?? 0}** active, **${c.pending_verification ?? 0}** pending_verification, **${c.outdated ?? 0}** outdated, **${c.archived ?? 0}** archived`,
+        `- Recall feedback: **${fb.totalUsed ?? 0}** used, **${fb.totalRejected ?? 0}** rejected (adoption rate **${rateStr}**)`,
+      );
     }
     const actorStr = Object.entries(report.cloud.actors || {})
       .map(([k, v]) => `${k}=${v}`)

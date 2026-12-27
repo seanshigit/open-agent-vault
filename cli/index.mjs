@@ -15,15 +15,19 @@ import {
   cmdDiff,
   cmdDoctor,
   cmdDrive,
+  cmdFeedback,
   cmdHistory,
   cmdHooks,
   cmdInsights,
   cmdMcp,
   cmdMemory,
+  cmdNote,
+  cmdOutline,
   cmdProject,
   cmdResolve,
   cmdRevert,
   cmdRules,
+  cmdSection,
   cmdStatus,
   cmdTask,
   cmdToken,
@@ -236,13 +240,64 @@ function saveConfig(cfg) {
   }
 }
 
-function parseFlags(argv) {
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "json",
+  "force",
+  "dry-run",
+  "allow-secrets",
+  "e2ee",
+  "no-backup",
+  "no-push",
+  "full",
+  "raw",
+  "append",
+  "share",
+  "revoke",
+  "all",
+  "quiet",
+  "readonly",
+  "auto-capture",
+  "check",
+  "local-only",
+  "upload-telemetry",
+  "sync-telemetry",
+  "include-projects",
+  "stdin",
+  "reconcile",
+  "verify",
+  "detached",
+  "context",
+  "include-inactive",
+  "include-cross-project",
+]);
+
+export function parseFlags(argv) {
   const positionals = [];
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    if (arg === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
     if (arg.startsWith("--")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 2) {
+        const key = arg.slice(2, eqIdx);
+        const rawVal = arg.slice(eqIdx + 1);
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = rawVal !== "false" && rawVal !== "0";
+        } else {
+          flags[key] = rawVal;
+        }
+        continue;
+      }
       const key = arg.slice(2);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (!next || next.startsWith("--")) {
         flags[key] = true;
@@ -764,13 +819,20 @@ const cliCtx = {
 
 export function isLocalOnlyCommand(argv) {
   const { positionals, flags } = parseFlags(argv || []);
-  const [cmd, sub] = positionals;
+  const [cmd, sub, sub2] = positionals;
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || flags.help) return true;
   if (cmd === "daemon") return true;
   if (cmd === "rules" && (!sub || sub === "compile" || sub === "sync" || sub === "drift")) {
     return true;
   }
-  if (cmd === "hooks" && (!sub || sub === "install" || sub === "status" || sub === "uninstall")) {
+  if (
+    cmd === "hooks" &&
+    (!sub ||
+      sub === "install" ||
+      sub === "status" ||
+      sub === "uninstall" ||
+      (sub === "run" && sub2 === "stop" && !flags.detached))
+  ) {
     return true;
   }
   if (cmd === "drive" && (!sub || sub === "list" || sub === "detect" || sub === "add" || sub === "remove")) {
@@ -842,6 +904,10 @@ async function dispatchCommand(cmd, sub, rest, flags) {
     case "diff": return cmdDiff(cliCtx, [sub, ...rest].filter(Boolean), flags);
     case "resolve": return cmdResolve(cliCtx, [sub, ...rest].filter(Boolean), flags);
     case "upgrade": return cmdUpgrade(cliCtx, flags);
+    case "outline": return cmdOutline(cliCtx, [sub, ...rest].filter(Boolean), flags);
+    case "section": return cmdSection(cliCtx, [sub, ...rest].filter(Boolean), flags);
+    case "note": return cmdNote(cliCtx, [sub, ...rest].filter(Boolean), flags);
+    case "feedback": return cmdFeedback(cliCtx, [sub, ...rest].filter(Boolean), flags);
     default:
       console.log(HELP_TEXT);
       return null;
@@ -852,7 +918,7 @@ async function main() {
   ensureProxyBootstrap();
   const { positionals, flags } = parseFlags(process.argv.slice(2));
   const [cmd, sub, ...rest] = positionals;
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h" || flags.help) {
     console.log(HELP_TEXT);
     return;
   }
@@ -860,7 +926,13 @@ async function main() {
   runHttpRetries = 0;
   const startedAt = performance.now();
   const proxyActive = process.env.NODE_USE_ENV_PROXY === "1";
-  const safeTelemetry = sanitizeTelemetryCommand(cmd, sub && !sub.startsWith("-") ? sub : undefined);
+  const rawTelemetrySub =
+    cmd === "hooks" && sub === "run" && rest[0] === "stop"
+      ? "stop"
+      : sub && !sub.startsWith("-")
+        ? sub
+        : undefined;
+  const safeTelemetry = sanitizeTelemetryCommand(cmd, rawTelemetrySub);
   try {
     await dispatchCommand(cmd, sub, rest, flags);
     if (cmd !== "watch") {

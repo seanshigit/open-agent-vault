@@ -128,30 +128,27 @@ jobs:
           echo "OK: 0 shell: true usages in cli/"
 
           status=0
-          grep -rnEi '(^|[[:space:]])onclick[[:space:]]*=|onclick=' src/ui* || status=$?
+          grep -rnEi '(^|[[:space:]])(onclick|onchange|onsubmit|onerror|onload)[[:space:]]*=|(onclick|onchange|onsubmit|onerror|onload)=|javascript:' src/ui* || status=$?
           if [ "$status" -eq 0 ]; then
-            echo "FAIL: inline onclick= handler is forbidden in src/ui* (use addEventListener delegation)."
+            echo "FAIL: inline JS event handler or javascript: URI is forbidden in src/ui* (use addEventListener delegation)."
             exit 1
           elif [ "$status" -ne 1 ]; then
             echo "FAIL: grep error while scanning src/ui* (exit $status)."
             exit "$status"
           fi
-          echo "OK: 0 inline onclick= handlers in src/ui*"
+          echo "OK: 0 inline event handlers or javascript: URIs in src/ui*"
 
-          STYLE_FILES=(src/ui/markup.ts src/ui/client.ts)
-          if [ -f src/ui/demo.ts ]; then
-            STYLE_FILES+=(src/ui/demo.ts)
-          fi
+          STYLE_FILES=(src/ui/markup.ts src/ui/client.ts src/ui/demo.ts)
           status=0
-          grep -rnE 'style="' "${STYLE_FILES[@]}" || status=$?
+          grep -rnEi '(^|[[:space:]<])style[[:space:]]*=[[:space:]]*["'\'']' "${STYLE_FILES[@]}" || status=$?
           if [ "$status" -eq 0 ]; then
-            echo "FAIL: inline style=\"...\" attribute is forbidden in ${STYLE_FILES[*]} (strict CSP3 nonce policy)."
+            echo "FAIL: inline style=\"...\" or style='...' attribute is forbidden in ${STYLE_FILES[*]} (strict CSP3 nonce policy)."
             exit 1
           elif [ "$status" -ne 1 ]; then
             echo "FAIL: grep error while scanning ${STYLE_FILES[*]} (exit $status)."
             exit "$status"
           fi
-          echo "OK: 0 inline style=\"...\" attributes in ${STYLE_FILES[*]}"
+          echo "OK: 0 inline style=\"...\" or style='...' attributes in ${STYLE_FILES[*]}"
 
           node --input-type=module - <<'EOF'
           import fs from "node:fs";
@@ -170,7 +167,7 @@ jobs:
           console.log("OK: README.md has exactly 4 commit-pinned jsDelivr images");
           EOF
 
-      - name: Worker bundle dry-run & size ceiling (<= 260 KiB raw / <= 72 KiB gzip)
+      - name: Worker bundle dry-run & size ceiling (<= 280 KiB raw / <= 78 KiB gzip)
         env:
           WRANGLER_HIDE_BANNER: "true"
         run: |
@@ -207,8 +204,8 @@ jobs:
           };
           const rawKiB = toKiB(m[1], m[2]);
           const gzipKiB = toKiB(m[3], m[4]);
-          const RAW_MAX = 260;
-          const GZIP_MAX = 72;
+          const RAW_MAX = 280;
+          const GZIP_MAX = 78;
           if (!(rawKiB <= RAW_MAX) || !(gzipKiB <= GZIP_MAX)) {
             console.error(
               `FAIL: Worker bundle exceeds ceiling — raw=${rawKiB.toFixed(2)} KiB (limit <= ${RAW_MAX} KiB), gzip=${gzipKiB.toFixed(2)} KiB (limit <= ${GZIP_MAX} KiB)`

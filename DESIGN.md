@@ -143,6 +143,27 @@ Strict cool-slate neutral ramp (zero warm/cool gray drift, zero pure `#000000`).
   - Compact `20px` height monospace badge (`EN ↔ 中文`) positioned beside the `/` keycap inside search input wrappers (`.ig`) on `≥ 640px` (`hidden` below `640px` to prevent mobile crowding): `#6A98E6` ink on `#080B10` well (**6.80:1** AA+), `1px solid rgba(106, 152, 230, 0.34)`, `4px` radius, `pointer-events: none`.
   - Zero inline `style="..."` or `onclick=` attributes; all v4 classes live exclusively inside `<style nonce="{{CSP_NONCE}}">`.
 
+### v5 Additions: Memory Lifecycle Governance, Safety Cues & Feedback Pills
+
+All v5 governance elements reuse existing semantic tokens (`.co`, `.cw2`, `.cd`, `.ca`, `.pl`, `.mt`) to keep the v5 UI delta strictly **`≤ 3.5 KiB gzip`** while achieving **WCAG 2.1 AA+ / AAA** contrast and **zero emojis** (per §9):
+
+- **Lifecycle Status Pills** (`22px` height, `999px` radius, `11px` `--font-mono` `600` weight):
+  - **`active`** (`.pl.co`): `#66D4A0` ink on `rgba(54, 179, 126, 0.13)` (effective `#162A2E`), **8.18:1** (AAA).
+  - **`pending`** (`pending_verification`, `.pl.cw2`): `#E5AC5B` ink on `rgba(214, 146, 58, 0.14)` (effective `#2D2725`), **7.27:1** (AAA).
+  - **`outdated`** (`.pl.cd`): `#EE8C8C` ink on `rgba(212, 89, 89, 0.14)` (effective `#2C1F2A`), **6.56:1** (AA+). Pairs with `.st-o` muted strikethrough body text (`color: #8B9BB4` on `#111622`, **6.41:1** AA+ — never drop contrast via low `opacity`).
+  - **`archived`** (`.pl`): `#A3B2C9` ink on `rgba(139, 155, 180, 0.12)` (effective `#202634`), **7.04:1** (AAA).
+- **Authorization Safety Micro-Tags** (`18px` height, `4px` radius, `10px` `--font-mono` `600` weight, Void Well `#080B10` fill):
+  - **`reference_only`** (`.sf`): `#9AA8BF` ink on `#080B10`, `1px solid #2E3B54`, **8.19:1** (AAA). Shown when `referenceOnly === true && !analogyOnly`.
+  - **`analogy_only`** (`.sf.sf-a`): `#E5AC5B` ink on `#080B10`, `1px solid rgba(214, 146, 58, 0.38)`, **9.74:1** (AAA). Shown when `analogyOnly === true` (`scopeStatus === "cross_project_analogy"`).
+- **Quick Adoption Feedback Action Pills** (Zero-emoji typographic precision — no `👍`/`⚠️` OS emoji glyphs):
+  - **`Used`** (`.sc.sm.fb-u`): Compact `28px` (`36px` mobile) button; hover tints subtle emerald border (`rgba(54, 179, 126, 0.45)` + `#66D4A0` ink); invokes `POST /api/feedback` `{ outcome: "used" }`.
+  - **`Verify`** (`.ca.sm`): Shown **only** on `pending_verification` records; Vault Cobalt tint (`#6A98E6`); invokes `POST /api/feedback` `{ outcome: "used", verify: true }`.
+  - **`Stale`** (`.cw2.sm`): Shown on `active` / `pending_verification` records; Amber Signal tint (`#E5AC5B`); invokes `POST /api/feedback` `{ outcome: "outdated" }`.
+  - In Demo Mode (`dm === 1`), all feedback buttons carry `.dm-ro` + `aria-disabled="true"` (NOT native `disabled`) so clicks trigger the guided read-only Demo toast; for authenticated `read`-only scoped tokens, feedback buttons are omitted or natively disabled (`disabled aria-disabled="true"`).
+- **Insights Memory Governance Card (`.gv` / `.gvc`)**:
+  - Single framed panel (`#111622`) with header `Memory Governance` + right-aligned emerald `Adoption: XX.X%` pill (or neutral `—` when `adoptionRate === null`).
+  - Inside: 4-column hairline-bordered grid (`.gv`, collapses to `2×2` `< 640px`) of recessed Void Well tiles (`.gvc`, `#080B10`, `1px solid #242F44`) displaying `Active` (`#66D4A0`), `Pending` (`#E5AC5B`), `Outdated` (`#EE8C8C`), and `Archived` (`#EDF2FA`, **14.81:1** AAA) counts with muted `Xm · Yc` sub-captions, above a clean `<progress class="mt mto">` Recall Adoption bar (`X used · Y rejected`).
+
 ---
 
 ## 6. Responsive Breakpoints (`375px` – `1440px`)

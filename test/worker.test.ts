@@ -1158,14 +1158,14 @@ describe("Open Agent Vault Worker", () => {
       },
     });
 
-    // 3. MCP tools (13 total: 7 original + 3 project tools + 3 context tools)
+    // 3. MCP tools (17 total: 7 original + 3 project + 3 context + 4 v5 governance/outline tools)
     const toolsRes = await app.request(
       "/mcp",
       { method: "POST", headers: auth, body: JSON.stringify({ jsonrpc: "2.0", id: 30, method: "tools/list" }) },
       env,
     );
     const toolsData = (await toolsRes.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(toolsData.result.tools).toHaveLength(13);
+    expect(toolsData.result.tools).toHaveLength(17);
 
     const mcpSearch = await app.request(
       "/mcp",

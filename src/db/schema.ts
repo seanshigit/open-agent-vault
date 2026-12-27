@@ -25,7 +25,14 @@ export const SCHEMA_STATEMENTS = [
     source_agent TEXT NOT NULL DEFAULT '',
     importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
     updated_at TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_verification', 'outdated', 'archived')),
+    project_slug TEXT NOT NULL DEFAULT '',
+    verified_at TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT NOT NULL DEFAULT '',
+    use_count INTEGER NOT NULL DEFAULT 0,
+    reject_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT NOT NULL DEFAULT ''
   )`,
   `CREATE INDEX IF NOT EXISTS idx_memories_category_updated ON memories (category, updated_at DESC)`,
   `CREATE TABLE IF NOT EXISTS tasks (
@@ -89,7 +96,13 @@ export const SCHEMA_STATEMENTS = [
     version INTEGER NOT NULL DEFAULT 1,
     share_token_hash TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_verification', 'outdated', 'archived')),
+    verified_at TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT NOT NULL DEFAULT '',
+    use_count INTEGER NOT NULL DEFAULT 0,
+    reject_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT NOT NULL DEFAULT ''
   )`,
   `CREATE INDEX IF NOT EXISTS idx_contexts_updated ON contexts (updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_contexts_project_updated ON contexts (project, updated_at DESC)`,
@@ -190,24 +203,104 @@ export function markFtsUnavailable(db: D1Database): void {
   ftsAvailable.set(db, false);
 }
 
+export const V5_MEMORY_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["status", `ALTER TABLE memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_verification', 'outdated', 'archived'))`],
+  ["project_slug", `ALTER TABLE memories ADD COLUMN project_slug TEXT NOT NULL DEFAULT ''`],
+  ["verified_at", `ALTER TABLE memories ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''`],
+  ["superseded_by", `ALTER TABLE memories ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''`],
+  ["use_count", `ALTER TABLE memories ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0`],
+  ["reject_count", `ALTER TABLE memories ADD COLUMN reject_count INTEGER NOT NULL DEFAULT 0`],
+  ["last_used_at", `ALTER TABLE memories ADD COLUMN last_used_at TEXT NOT NULL DEFAULT ''`],
+];
+
+export const V5_CONTEXT_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["status", `ALTER TABLE contexts ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'pending_verification', 'outdated', 'archived'))`],
+  ["verified_at", `ALTER TABLE contexts ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''`],
+  ["superseded_by", `ALTER TABLE contexts ADD COLUMN superseded_by TEXT NOT NULL DEFAULT ''`],
+  ["use_count", `ALTER TABLE contexts ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0`],
+  ["reject_count", `ALTER TABLE contexts ADD COLUMN reject_count INTEGER NOT NULL DEFAULT 0`],
+  ["last_used_at", `ALTER TABLE contexts ADD COLUMN last_used_at TEXT NOT NULL DEFAULT ''`],
+];
+
+export const V5_GOVERNANCE_INDEX_STATEMENTS = [
+  `CREATE INDEX IF NOT EXISTS idx_memories_status_project ON memories (status, project_slug, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_contexts_status_project ON contexts (status, project, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_memories_superseded_by ON memories (superseded_by)`,
+] as const;
+
+const PRAGMA_TABLE_INFO = [
+  "PRAGMA table_info(memories)",
+  "PRAGMA table_info(contexts)",
+] as const;
+
+function extractColumnNames(res?: D1Result<unknown>): Set<string> {
+  const names = new Set<string>();
+  const rows = (res?.results ?? []) as Array<{ name?: unknown }>;
+  for (const r of rows) {
+    if (typeof r?.name === "string" && r.name) names.add(r.name);
+  }
+  return names;
+}
+
+async function ensureV5GovernanceColumns(
+  db: D1Database,
+  memPragma?: D1Result<unknown>,
+  ctxPragma?: D1Result<unknown>,
+): Promise<void> {
+  const memCols = extractColumnNames(memPragma);
+  const ctxCols = extractColumnNames(ctxPragma);
+  // Gracefully skip on legacy mock D1 test harnesses that do not implement PRAGMA table_info
+  if (memCols.size === 0 && ctxCols.size === 0) return;
+
+  const missingAlters: string[] = [];
+  if (memCols.size > 0) {
+    for (const [col, ddl] of V5_MEMORY_COLUMNS) {
+      if (!memCols.has(col)) missingAlters.push(ddl);
+    }
+  }
+  if (ctxCols.size > 0) {
+    for (const [col, ddl] of V5_CONTEXT_COLUMNS) {
+      if (!ctxCols.has(col)) missingAlters.push(ddl);
+    }
+  }
+
+  for (const sql of missingAlters) {
+    try {
+      await db.prepare(sql).run();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column name/i.test(msg)) throw err;
+    }
+  }
+
+  await db.batch(V5_GOVERNANCE_INDEX_STATEMENTS.map((sql) => db.prepare(sql)));
+}
+
 /**
- * Idempotently bootstraps D1 tables, indexes, and FTS5 virtual tables/triggers
- * in 1 D1 batch per D1Database instance (falling back to core tables if FTS5 is unavailable).
+ * Idempotently bootstraps D1 tables, v5 governance columns/indexes, and FTS5 virtual
+ * tables/triggers per D1Database instance (falling back to core tables if FTS5 is unavailable).
  */
 export function ensureSchema(db: D1Database): Promise<void> {
   let ready = schemaReady.get(db);
   if (!ready) {
-    ready = db
-      .batch([...SCHEMA_STATEMENTS, ...FTS_SCHEMA_STATEMENTS].map((sql) => db.prepare(sql)))
-      .then(() => {
+    ready = (async () => {
+      try {
+        const res = await db.batch(
+          [...SCHEMA_STATEMENTS, ...FTS_SCHEMA_STATEMENTS, ...PRAGMA_TABLE_INFO].map((sql) =>
+            db.prepare(sql),
+          ),
+        );
         ftsAvailable.set(db, true);
-      })
-      .catch(async (err) => {
+        await ensureV5GovernanceColumns(db, res[res.length - 2], res[res.length - 1]);
+      } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/fts5|virtual\s+table/i.test(msg)) {
           try {
-            await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+            const coreRes = await db.batch(
+              [...SCHEMA_STATEMENTS, ...PRAGMA_TABLE_INFO].map((sql) => db.prepare(sql)),
+            );
             ftsAvailable.set(db, false);
+            await ensureV5GovernanceColumns(db, coreRes[coreRes.length - 2], coreRes[coreRes.length - 1]);
             return;
           } catch (coreErr) {
             schemaReady.delete(db);
@@ -216,7 +309,8 @@ export function ensureSchema(db: D1Database): Promise<void> {
         }
         schemaReady.delete(db);
         throw err;
-      });
+      }
+    })();
     schemaReady.set(db, ready);
   }
   return ready;

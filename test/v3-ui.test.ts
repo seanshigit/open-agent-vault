@@ -559,7 +559,7 @@ describe("v3 Web Console UI, CSP3 Nonce & Sandboxed Security (src/ui/*)", () => 
     expect(renderDashboardHtml("Plain Vault")).toContain("<style>");
   });
 
-  it("enforces zero inline handlers/styles/CDNs, all 7 tabs, clean JS parse, and v4 UI byte budgets", () => {
+  it("enforces zero inline handlers/styles/CDNs, all 7 tabs, clean JS parse, and v5 UI byte budgets", () => {
     const coreUiFiles = ["src/ui.ts", "src/ui/styles.ts", "src/ui/markup.ts", "src/ui/client.ts"];
     const allUiFiles = [...coreUiFiles, "src/ui/demo.ts"];
     let coreBytes = 0;
@@ -573,11 +573,11 @@ describe("v3 Web Console UI, CSP3 Nonce & Sandboxed Security (src/ui/*)", () => 
       expect(content).not.toMatch(/\bjavascript:/i);
       expect(content).not.toMatch(/\bwindow\.confirm\b|\beval\s*\(|\bnew\s+Function\s*\(/);
       if (rel !== "src/ui/styles.ts") {
-        expect(content).not.toMatch(/\bstyle\s*=\s*"/i);
+        expect(content).not.toMatch(/\bstyle\s*=\s*["']/i);
       }
     }
-    expect(coreBytes).toBeLessThanOrEqual(62 * 1024);
-    expect(totalBytes).toBeLessThanOrEqual(78 * 1024);
+    expect(coreBytes).toBeLessThanOrEqual(72 * 1024);
+    expect(totalBytes).toBeLessThanOrEqual(90 * 1024);
 
     // Client + demo scripts parse cleanly as ES2022 JS
     expect(() => new Function(DASHBOARD_DEMO_SCRIPT)).not.toThrow();
@@ -585,7 +585,7 @@ describe("v3 Web Console UI, CSP3 Nonce & Sandboxed Security (src/ui/*)", () => 
 
     const html = renderDashboardHtml("Open Agent Vault", { nonce: "test_nonce_123456789012" });
     expect(html).not.toMatch(/\b(onclick|onchange|onsubmit|oninput|onerror|onload)\s*=/i);
-    expect(html).not.toMatch(/\bstyle\s*=\s*"/i);
+    expect(html).not.toMatch(/\bstyle\s*=\s*["']/i);
     expect(html).not.toMatch(/https?:\/\/(fonts\.googleapis|cdn\.|unpkg\.|jsdelivr|cdnjs)/i);
     expect(html).not.toMatch(/<link\s+[^>]*rel="stylesheet"|<script\s+[^>]*src=/i);
     expect(html).not.toMatch(/\bjavascript:/i);

@@ -45,9 +45,21 @@ import { cmdMcp } from "./mcp-installer.mjs";
 import { cmdDoctor } from "./doctor.mjs";
 import { cmdHooks } from "./hooks.mjs";
 import { cmdDiff, cmdResolve } from "./merge.mjs";
+import { cmdFeedback, cmdNote, cmdOutline, cmdSection } from "./note.mjs";
 import { cmdUpgrade } from "./upgrade.mjs";
 
-export { cmdMcp, cmdDoctor, cmdHooks, cmdDiff, cmdResolve, cmdUpgrade };
+export {
+  cmdMcp,
+  cmdDoctor,
+  cmdHooks,
+  cmdDiff,
+  cmdResolve,
+  cmdUpgrade,
+  cmdOutline,
+  cmdSection,
+  cmdNote,
+  cmdFeedback,
+};
 
 export const HELP_TEXT = `Open Agent Vault CLI (oav)
 
@@ -63,20 +75,29 @@ Commands:
                                                    Watch local rules/skills (targeted fast-path)
   oav daemon <install|uninstall|status> [--auto-mirror] [--auto-capture]
                                                    Manage macOS LaunchAgent background sync
-  oav hooks <install|status|uninstall|run> [--git [dir]] [--agent claude] [--all] [--dry-run] [--json]
-                                                   Install/manage Git post-commit & Claude Stop hooks
+  oav hooks <install|status|uninstall|run> [--git [dir]] [--agent claude|codex|antigravity|all] [--all] [--dry-run] [--json]
+                                                   Install/manage Git post-commit & Claude/Codex/Antigravity Stop hooks
   oav mcp <install|status|uninstall> --client <c>  One-click MCP setup (codex/claude/antigravity/cursor)
   oav doctor [--json]                              8-point end-to-end health, drift & security diagnostics
   oav rules <compile|sync|drift> [masterPath] [--target <name>] [--readonly] [--dry-run] [--json]
                                                    Compile, sync (0444 readonly), & check rules drift
-  oav capture [--file <path>] [--agent <name>] [--slug <slug>] [--quiet]
+  oav outline <kind> <slug> [--json]               Fetch progressive Markdown heading outline (skill|rule|knowledge|context)
+  oav section <kind> <slug> <sectionId> [--offset N] [--max-bytes N] [--expected-sha256 <sha>] [--json]
+                                                   Fetch byte-bounded Markdown section with CAS drift check
+  oav note <slug> [--section "<Heading>"] (--stdin|--text "..."|--file <path>) [--project <slug>] [--status active|pending_verification] [--reconcile] [--force] [--json]
+                                                   Append secret-scanned, fence-aware note to a context
+  oav feedback <used|rejected|outdated> <id> [--kind memory|context] [--verify] [--superseded-by <id>] [--json]
+                                                   Record recall adoption feedback & verify pending entries
+  oav capture [--file <path>] [--agent <name>] [--slug <slug>] [--project <slug>] [--status active|pending_verification] [--quiet]
                                                    Capture & redact local session transcript
   oav history <kind> <slug>                        List version snapshots of a vault item
   oav revert <kind> <slug> <version>               Roll back a vault item to a prior version
   oav audit [--limit 50] [--action] [--actor]      View agent & API write audit log
   oav token <create|list|revoke> [...]             Manage scoped API tokens
-  oav memory add "<text>" [--category habit]       Save a habit or preference
-  oav memory list [query]                          Search cloud memories
+  oav memory add "<text>" [--category habit] [--project <slug>] [--status active|pending_verification]
+                                                   Save a habit or preference
+  oav memory list [query] [--project <slug>] [--status <state>] [--include-inactive] [--include-cross-project]
+                                                   Search cloud memories with governance metadata
   oav task add "<title>" [--status done] [--notes] Log a task record
   oav task list                                    List cloud tasks
   oav project push [dir] [--slug <name>]           Upload & index a local project to cloud
@@ -84,9 +105,11 @@ Commands:
   oav project search "<query>" [--project <slug>]  Search indexed symbols & files
   oav project get <slug> <relPath>                 Directly recall a cloud project file
   oav project pull <slug> [targetDir] [--force]    Restore a cloud project locally
-  oav context save <slug> [--file|--text] [--share] Save/append universal AI context
-  oav context list [query]                         List saved AI contexts
-  oav context get <slug> [--raw]                   Fetch context JSON or raw Markdown
+  oav context save <slug> [--file|--text] [--project <slug>] [--status active|pending_verification] [--share]
+                                                   Save/append universal AI context
+  oav context list [query] [--project <slug>] [--status <state>] [--include-inactive] [--include-cross-project]
+                                                   List saved AI contexts
+  oav context get <slug> [--raw] [--project <slug>] Fetch context JSON or raw Markdown
   oav context share <slug> [--revoke]              Generate or revoke read-only AI URL
   oav context export <dir>                         Export all contexts + _INDEX.md to any cloud drive
   oav drive detect                                 Auto-detect mounted cloud drives & CLIs
@@ -123,21 +146,71 @@ export async function cmdStatus(ctx) {
   );
 }
 
-export async function cmdMemory(ctx, sub, rest, flags) {
+export async function cmdMemory(ctx, sub, rest, flags = {}) {
   const cfg = ctx.loadConfig();
   if (sub === "add") {
     const content = rest.join(" ").trim();
-    if (!content) throw new Error('Usage: oav memory add "<text>" [--category habit]');
+    if (!content) {
+      throw new Error(
+        'Usage: oav memory add "<text>" [--category habit] [--project <slug>] [--status active|pending_verification]',
+      );
+    }
+    const projectSlug =
+      typeof flags.project === "string" && flags.project.trim()
+        ? flags.project.trim()
+        : typeof flags["project-slug"] === "string" && flags["project-slug"].trim()
+          ? flags["project-slug"].trim()
+          : undefined;
+    const status =
+      typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : undefined;
+    const supersededBy =
+      typeof flags["superseded-by"] === "string" && flags["superseded-by"].trim()
+        ? flags["superseded-by"].trim()
+        : undefined;
     const { memory } = await ctx.apiRequest(cfg, "/api/memories", {
       method: "POST",
-      body: JSON.stringify({ content, category: flags.category || "habit", sourceAgent: "cli" }),
+      body: JSON.stringify({
+        content,
+        category: typeof flags.category === "string" && flags.category.trim() ? flags.category.trim() : "habit",
+        sourceAgent: "cli",
+        ...(projectSlug ? { projectSlug } : {}),
+        ...(status ? { status } : {}),
+        ...(supersededBy ? { supersededBy } : {}),
+      }),
     });
-    console.log(`Saved memory ${memory.id}`);
-    return;
+    if (flags.json) {
+      console.log(JSON.stringify({ memory }, null, 2));
+    } else {
+      console.log(`Saved memory ${memory.id}${memory.status ? ` [${memory.status}]` : ""}`);
+    }
+    return memory;
   }
   const q = rest.join(" ").trim();
-  const { memories } = await ctx.apiRequest(cfg, `/api/memories${q ? `?q=${encodeURIComponent(q)}` : ""}`);
-  for (const m of memories) console.log(`[${m.category}] ${m.content} (${m.updatedAt.slice(0, 10)})`);
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (typeof flags.category === "string" && flags.category.trim()) params.set("category", flags.category.trim());
+  if (typeof flags.project === "string" && flags.project.trim()) params.set("project", flags.project.trim());
+  if (typeof flags.status === "string" && flags.status.trim()) params.set("status", flags.status.trim());
+  if (flags["include-inactive"]) params.set("includeInactive", "1");
+  if (flags["include-cross-project"]) params.set("includeCrossProject", "1");
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const { memories } = await ctx.apiRequest(cfg, `/api/memories${qs}`);
+  if (flags.json) {
+    console.log(JSON.stringify({ memories }, null, 2));
+    return memories;
+  }
+  for (const m of memories) {
+    const meta = [
+      m.category,
+      m.status && m.status !== "active" ? m.status : "",
+      m.projectSlug || "",
+      m.analogyOnly ? "analogy-only" : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    console.log(`[${meta}] ${m.content} (${m.updatedAt.slice(0, 10)})`);
+  }
+  return memories;
 }
 
 export async function cmdTask(ctx, sub, rest, flags) {
@@ -365,6 +438,12 @@ export async function cmdContext(ctx, sub, rest, flags) {
         content,
         append: Boolean(flags.append),
         allowSecrets: Boolean(flags["allow-secrets"]),
+        ...(typeof flags.status === "string" && flags.status.trim()
+          ? { status: flags.status.trim() }
+          : {}),
+        ...(typeof flags["superseded-by"] === "string" && flags["superseded-by"].trim()
+          ? { supersededBy: flags["superseded-by"].trim() }
+          : {}),
       }),
     });
 
@@ -395,24 +474,45 @@ export async function cmdContext(ctx, sub, rest, flags) {
 
   if (sub === "list") {
     const q = rest.join(" ").trim();
-    const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (typeof flags.project === "string" && flags.project.trim()) params.set("project", flags.project.trim());
+    if (typeof flags.status === "string" && flags.status.trim()) params.set("status", flags.status.trim());
+    if (flags["include-inactive"]) params.set("includeInactive", "1");
+    if (flags["include-cross-project"]) params.set("includeCrossProject", "1");
+    const qs = params.toString() ? `?${params.toString()}` : "";
     const { contexts } = await ctx.apiRequest(cfg, `/api/contexts${qs}`);
+    if (flags.json) {
+      console.log(JSON.stringify({ contexts }, null, 2));
+      return contexts;
+    }
     for (const c of contexts) {
+      const statusTag = c.status && c.status !== "active" ? ` · ${c.status}` : "";
       console.log(
-        `${c.slug} [v${c.version}${c.project ? ` · ${c.project}` : ""}${c.shared ? " · shared" : ""}] ${c.title} (${c.updatedAt.slice(0, 16)})`,
+        `${c.slug} [v${c.version}${statusTag}${c.project ? ` · ${c.project}` : ""}${c.shared ? " · shared" : ""}] ${c.title} (${c.updatedAt.slice(0, 16)})`,
       );
     }
-    return;
+    return contexts;
   }
 
   if (sub === "get") {
     const slug = rest[0];
-    if (!slug) throw new Error("Usage: oav context get <slug> [--raw]");
+    if (!slug) throw new Error("Usage: oav context get <slug> [--raw] [--project <slug>]");
+    const projectQs =
+      typeof flags.project === "string" && flags.project.trim()
+        ? `project=${encodeURIComponent(flags.project.trim())}`
+        : "";
     if (flags.raw) {
-      const md = await ctx.apiTextRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}?format=markdown`);
+      const md = await ctx.apiTextRequest(
+        cfg,
+        `/api/contexts/${encodeURIComponent(slug)}?format=markdown${projectQs ? `&${projectQs}` : ""}`,
+      );
       process.stdout.write(md);
     } else {
-      const { context } = await ctx.apiRequest(cfg, `/api/contexts/${encodeURIComponent(slug)}`);
+      const { context } = await ctx.apiRequest(
+        cfg,
+        `/api/contexts/${encodeURIComponent(slug)}${projectQs ? `?${projectQs}` : ""}`,
+      );
       console.log(JSON.stringify(context, null, 2));
     }
     return;
@@ -1016,6 +1116,9 @@ export async function cmdCapture(ctx, flags = {}) {
       project: typeof flags.project === "string" ? flags.project : "",
       sourceAgent: agent || "capture",
       content: parsed.content,
+      ...(typeof flags.status === "string" && flags.status.trim()
+        ? { status: flags.status.trim() }
+        : {}),
     }),
   });
   if (!quiet) {

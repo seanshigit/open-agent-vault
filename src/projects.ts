@@ -194,9 +194,9 @@ export async function listProjects(
   const binds: unknown[] = [];
 
   if (opts.query?.trim()) {
-    const like = `%${opts.query.trim()}%`;
-    clauses.push("(slug LIKE ? OR name LIKE ? OR description LIKE ? OR tags LIKE ?)");
-    binds.push(like, like, like, like);
+    const like = buildMultiTermLikeClause(["slug", "name", "description", "tags"], [opts.query.trim()]);
+    clauses.push(like.sql);
+    binds.push(...like.binds);
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";

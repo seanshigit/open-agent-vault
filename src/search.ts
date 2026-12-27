@@ -3,6 +3,8 @@ import type { VaultEnv } from "./db/types";
 const CJK = /[\u4e00-\u9fff]/;
 const CJK_RUN = /[\u4e00-\u9fff]+/g;
 const STOP = new Set("a an to of in on is it or as at by be for the and with from".split(" "));
+const enc = new TextEncoder();
+const MAX_LIKE_INNER = 48;
 
 export const CONCEPT_CLUSTER_STRINGS: readonly string[] = `rate limit|brute force|throttle|cooldown|限流|防爆破|冷却
 rollback|revert|undo|restore|recovery|回滚|上线回滚|撤销|回退|恢复
@@ -89,7 +91,19 @@ const CLUSTERS: readonly Cluster[] = CONCEPT_CLUSTER_STRINGS.map((row) => {
 });
 
 export const hybridCandidateLimit = (n: number) => Math.min(Math.max(n * 3, 60), 200);
-export const escapeLikeTerm = (t: string) => t.replace(/([%_\\])/g, "\\$1");
+export const escapeLikeTerm = (t: string): string => {
+  let out = "", used = 0;
+  for (const ch of t) {
+    const e = ch === "%" || ch === "_" || ch === "\\" ? `\\${ch}` : ch;
+    const b = enc.encode(e).byteLength;
+    if (used + b > MAX_LIKE_INNER) break;
+    out += e;
+    used += b;
+  }
+  return out;
+};
+export const toLikePattern = (t: string): string => `%${escapeLikeTerm(t.trim())}%`;
+const fitsLike = (s: string) => enc.encode(s.replace(/([%_\\])/g, "\\$1")).byteLength <= MAX_LIKE_INNER;
 
 const hitC = (c: Cluster, low: string, p: string, w: Set<string>, sk?: Set<string>) =>
   c.cjk.some((t) => !sk?.has(t) && low.includes(t)) ||
@@ -129,14 +143,16 @@ export function planHybridSearch(rawQuery: string, maxLike = 8): SearchPlan {
       ? [raw, ...rr([rr(enL), [...rr(cnL.map((l) => l.filter((t) => normalized.includes(t) && t !== normalized))), ...primaryTerms, ...cjkBigrams]]), ...rr(cnL)]
       : [raw, ...rr([rr(cnL), primaryTerms]), ...rr(enL)]
     : [raw, ...primaryTerms, ...cjkBigrams];
-  return { raw, normalized, hasCjk, primaryTerms, cjkBigrams, matchedClusterIds, ftsQuery, preferLike: hasCjk || matchedClusterIds.length > 0 || !ftsQuery, likeTerms: uniq(cands, cap) };
+  const likeTerms = uniq(cands.filter(fitsLike), cap);
+  if (!likeTerms.length && raw) likeTerms.push(raw);
+  return { raw, normalized, hasCjk, primaryTerms, cjkBigrams, matchedClusterIds, ftsQuery, preferLike: hasCjk || matchedClusterIds.length > 0 || !ftsQuery, likeTerms };
 }
 
 export function buildMultiTermLikeClause(cols: readonly string[], terms: readonly string[]) {
   if (!terms.length) return { sql: "1=0", binds: [] as string[] };
   const binds: string[] = [];
   const g = terms.map((t) => {
-    const p = `%${escapeLikeTerm(t)}%`;
+    const p = toLikePattern(t);
     cols.forEach(() => binds.push(p));
     return `(${cols.map((c) => `${c} LIKE ? ESCAPE '\\'`).join(" OR ")})`;
   });
