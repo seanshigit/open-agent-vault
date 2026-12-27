@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/Storage-D1%20%2B%20R2-2563EB?style=for-the-badge&logoColor=white" alt="D1 + R2" />
   <img src="https://img.shields.io/badge/MCP-17%20Tools%20JSON--RPC-10B981?style=for-the-badge" alt="MCP 17 Tools" />
   <img src="https://img.shields.io/badge/CLI-Zero--Dep%20Node%2020%2B-1E293B?style=for-the-badge&logo=node.js&logoColor=white" alt="Zero-Dep CLI" />
+  <a href="https://x.com/blockchain_shi"><img src="https://img.shields.io/badge/Follow%20%40blockchain__shi-Build--in--Public%20Updates-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @blockchain_shi — Build-in-Public Updates" /></a>
 </p>
 
 <p align="center">
@@ -427,6 +428,8 @@ Open Agent Vault v5 的记忆生命周期治理（`active | pending_verification
 这是一个持续演进的开源个人基础设施项目，起因是被多设备、多 AI 工具的本地配置同步与记忆沉淀折腾得受不了，干脆在 Cloudflare 免费额度上打磨了一套够快、够安全、零外部 SaaS 依赖的私有底座。
 
 如果你也在用多台设备和多个 AI Coding Agent，欢迎先点开 [**Try Live Demo**](https://open-agent-vault.ingkeceo.workers.dev/?demo=1) 体验，也**非常欢迎提 Issue 拍砖、指出安全或设计上的盲区，或者直接发 PR 一起完善**。
+
+- **Build-in-Public Updates（构建与踩坑日志）**：在 X (Twitter) 关注 [**`@blockchain_shi`**](https://x.com/blockchain_shi) 获取架构拆解、性能实测与版本更新动态。
 
 ---
 
